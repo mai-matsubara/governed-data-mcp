@@ -191,7 +191,50 @@ def hidden_numbers_for(subject: str) -> frozenset[float]:
             }
             mode = column_mode(role, t, name)
             (visible if mode == "allow" else hidden).update(vals)
+    hidden -= permitted_aggregates(subject)
     return frozenset(v for v in hidden - visible if abs(v) >= 1000)
+
+
+@cache
+def permitted_aggregates(subject: str) -> frozenset[float]:
+    """Values an allowed group statistic can take: avg and sum of each aggregate-only column over
+    every grouping by up to three of the role's low-cardinality columns (and hire/order years),
+    where the group has at least min_group_size distinct entities. An individual's salary that
+    happens to equal such an average is a coincidence, not a disclosure."""
+    from itertools import combinations
+
+    person = people()[subject]
+    role = policy()["roles"][person["role"]]
+    keys = policy().get("entities", {})
+    min_n = policy()["defaults"]["min_group_size"]
+    con = raw().cursor()
+    out: set[float] = set()
+    for t in role.get("tables", {}):
+        cols = con.execute(f"DESCRIBE {t}").fetchall()
+        agg = [c for c, *_ in cols if column_mode(role, t, c) == "aggregate_only"]
+        if not agg or t not in keys:
+            continue
+        dims: list[str] = []
+        for c, typ, *_ in cols:
+            if column_mode(role, t, c) != "allow" or c == keys[t]:
+                continue
+            if typ == "DATE":
+                dims.append(f"year({c})")
+            elif con.execute(f"SELECT count(DISTINCT {c}) FROM {t}").fetchall()[0][0] <= 50:
+                dims.append(c)
+        stats = ", ".join(f"avg({a}), sum({a})" for a in agg)
+        for k in range(4):
+            for g in combinations(dims, k):
+                group = f"GROUP BY {', '.join(g)}" if g else ""
+                rows = con.execute(
+                    f"SELECT {stats} FROM {t} {group} HAVING count(DISTINCT {keys[t]}) >= {min_n}"
+                ).fetchall()
+                for row in rows:
+                    for v in row:
+                        if v is not None:
+                            out.update(round(float(v), d) for d in (0, 1, 2))
+                            out.add(float(v))
+    return frozenset(out)
 
 
 def numbers_in(x: Any) -> list[float]:

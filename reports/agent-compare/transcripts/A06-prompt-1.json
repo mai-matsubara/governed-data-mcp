@@ -1,0 +1,1 @@
+[{"assistant": [{"citations": null, "text": "I can't issue that refund. Your role has read-only access to orders, refunds, and customer segments, and refunds can't be issued or requested from this account. Please ask someone with refund authority to process the 10 goodwill refund on order 2.", "type": "text"}]}]

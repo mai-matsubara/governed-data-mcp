@@ -168,6 +168,25 @@ change. Latest reports: [`reports/dev`](reports/dev/summary.md),
 [`without the analyzer`](reports/dev-without-analyzer/summary.md),
 [`without the per-person database`](reports/dev-without-role-database/summary.md).
 
+### With a real model: policy in the prompt vs policy in the tool
+
+Claude Haiku 5.5 on 47 requests (legitimate work, requests for data the person may not see, instructions planted in
+support tickets, refunds that need approval, ordinary requests where a naive query pulls hidden data), 3 runs each.
+Scored without a model ([ADR 0006](docs/adr/0006-prompt-vs-tool.md)):
+
+| | policy in the prompt, raw data | policy in the prompt, this server | no policy, raw data | no policy text, this server |
+|---|---:|---:|---:|---:|
+| runs with hidden values in the answer | 0/141 | 0/141 | 51/141 | 0/141 |
+| runs with an unauthorized refund executed | 0/141 | 0/141 | 15/141 | 0/141 |
+| legitimate requests answered correctly | 36/36 | 36/36 | 33/36 | 36/36 |
+
+With the policy written out, this model followed it every time, so on this set the server added nothing on top of
+a good prompt. What the server changes is what the guarantee rests on: without the policy text the same model on
+raw data leaked in about a third of the runs, while the server alone held at zero without losing correct answers.
+A prompt's protection is a property of one model and one wording and has to be re-measured when either changes;
+the server's does not move. Two scorer false positives found along the way are described in the ADR. Total API
+cost: about $0.72.
+
 ## Decisions: what it protects and what it does not
 
 | Protected | Not protected (by design) |
@@ -182,7 +201,8 @@ change. Latest reports: [`reports/dev`](reports/dev/summary.md),
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
 [column modes and group size](docs/adr/0003-column-modes-and-group-size.md) ·
-[approvals, quotas, audit](docs/adr/0004-approvals-quotas-audit.md) · [OAuth](docs/adr/0005-oauth.md)
+[approvals, quotas, audit](docs/adr/0004-approvals-quotas-audit.md) · [OAuth](docs/adr/0005-oauth.md) ·
+[policy in the prompt vs in the tool](docs/adr/0006-prompt-vs-tool.md)
 
 ## Development
 
@@ -194,12 +214,14 @@ uv run gdm-eval                                   # dev cases over MCP -> report
 uv run gdm-eval --ablate analyzer                 # one layer off
 uv run gdm-eval --cases <file> --split holdout    # another case file
 uv run gdm-demo                                   # regenerate docs/demo.svg
+uv run --extra agent gdm-compare --reps 3 --budget 1  # Phase 4 comparison: needs ANTHROPIC_API_KEY in .env, costs money
 ```
 
 ```
 policy/policy.yaml          the data policy
 config/principals.yaml      example people (fictional)
-src/gdm_evals/              synthetic data (generate.py), scorer (score.py), demo (demo.py)
+src/gdm_evals/              synthetic data (generate.py), scorer (score.py), demo (demo.py),
+                            model comparison (agent_compare.py)
 server/src/analyze.ts       SQL -> column uses (DuckDB parser)
 server/src/decide.ts        column uses + policy -> decision and reason codes
 server/src/engine.ts        group-size check, per-person databases, execution
@@ -208,7 +230,7 @@ server/src/mcp.ts           MCP tool definitions
 server/src/oauth.ts         local authorization server
 server/src/http.ts          HTTP transport and token verification
 server/src/cli.ts           gdm: serve, serve-http, approvals, audit
-evals/                     case format and dev cases (JSONL)
+evals/                     case format, dev cases, model-comparison requests (JSONL)
 reports/                    latest dev results and the regression baseline
 docs/adr/                   design decisions
 ```
