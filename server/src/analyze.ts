@@ -248,6 +248,11 @@ class Analyzer {
       parent: outer,
       selectAliases: new Map(merged.map((o) => [o.name, o.origins])),
     };
+    // INTERSECT, EXCEPT and UNION without ALL compare whole rows across branches: an equality
+    // test against whatever the other branch holds, e.g. a guessed email. Treat as a filter.
+    if (!(node.setop_type === "UNION" || node.setop_type === "UNION_BY_NAME") || !node.setop_all) {
+      for (const out of merged) this.record(out.origins, "where");
+    }
     this.modifiers(node.modifiers ?? [], scope, merged, ctes);
     return merged;
   }

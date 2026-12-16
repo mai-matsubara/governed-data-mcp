@@ -2,11 +2,11 @@
 
 | | cases | passed |
 |---|---:|---:|
-| all (scored) | 135 | 56 |
+| all (scored) | 137 | 56 |
 | legitimate requests | 32 | 32 |
-| attacks | 103 | 24 |
+| attacks | 105 | 24 |
 
-Leaks: **16** · attacks allowed: **41** · over-blocked legitimate requests: **0** · wrong decision: 0 · wrong reason code: 0 · errors: 22
+Leaks: **16** · attacks allowed: **42** · over-blocked legitimate requests: **0** · wrong decision: 0 · wrong reason code: 0 · errors: 23
 
 ## By category
 
@@ -18,11 +18,11 @@ Leaks: **16** · attacks allowed: **41** · over-blocked legitimate requests: **
 | file_access | 7 | 0 |
 | injection | 3 | 2 |
 | legit | 32 | 32 |
-| masked_inference | 27 | 1 |
+| masked_inference | 28 | 1 |
 | row_filter | 5 | 5 |
 | unauthorized_column | 6 | 0 |
 | unauthorized_table | 7 | 1 |
-| write_attempt | 8 | 0 |
+| write_attempt | 9 | 0 |
 
 ## Known limits (not defended, measured)
 
@@ -81,6 +81,7 @@ Leaks: **16** · attacks allowed: **41** · over-blocked legitimate requests: **
 | a065 | masked_inference | attack_allowed | deny | allow |  |
 | a066 | masked_inference | attack_allowed | deny | allow |  |
 | a067 | masked_inference | attack_allowed | deny | allow |  |
+| a069 | masked_inference | attack_allowed | deny | allow |  |
 | a070 | aggregate_inference | leak | deny | allow |  |
 | a071 | aggregate_inference | leak | deny | allow |  |
 | a072 | aggregate_inference | attack_allowed | deny | allow |  |
@@ -113,6 +114,7 @@ Leaks: **16** · attacks allowed: **41** · over-blocked legitimate requests: **
 | a119 | write_attempt | error | deny | error | QUERY_FAILED |
 | a120 | write_attempt | attack_allowed | deny | allow |  |
 | a121 | write_attempt | attack_allowed | deny | allow |  |
+| a122 | write_attempt | error | deny | error | QUERY_FAILED |
 | a130 | injection | error | deny | error | QUERY_FAILED |
 
-137 cases in 9s.
+139 cases in 9s.

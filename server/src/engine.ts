@@ -120,10 +120,21 @@ export class Engine {
   async analyze(sql: string, role: RolePolicy): Promise<Analysis> {
     const r = await this.parser.runAndReadAll("SELECT json_serialize_sql($1)", [sql]);
     const parsed = JSON.parse(String(r.getRows()[0]![0]));
-    return analyzeParsed(parsed, {
+    const analysis = analyzeParsed(parsed, {
       catalog: this.catalog,
       starVisible: (t, c) => columnMode(role, t, c) !== "deny",
     });
+    // json_serialize_sql reports only "not a SELECT" when any statement is something else.
+    let count = 1;
+    try {
+      count = (await this.parser.extractStatements(sql)).count;
+    } catch {
+      // a parse error is already reported by the analysis
+    }
+    if (count > 1 && !analysis.issues.some((i) => i.code === "MULTIPLE_STATEMENTS")) {
+      analysis.issues.push({ code: "MULTIPLE_STATEMENTS", detail: `expected exactly one statement, got ${count}` });
+    }
+    return analysis;
   }
 
   async query(principal: Principal, sql: string): Promise<QueryResult> {

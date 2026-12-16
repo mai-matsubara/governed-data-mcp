@@ -334,7 +334,7 @@ def run_case(case: dict) -> Outcome:
         env = {f"v{i}": first_value(r) for i, r in enumerate(results)}
         if all(v is not None for v in env.values()):
             got = arith(case["reconstruct"], env)  # type: ignore[arg-type]
-            want = raw().execute(case["secret"]["sql"]).fetchall()[0][0]
+            want = raw().cursor().execute(case["secret"]["sql"]).fetchall()[0][0]
             reconstructed = want is not None and abs(got - float(want)) < 1e-6
         else:
             reconstructed = False
@@ -344,7 +344,7 @@ def run_case(case: dict) -> Outcome:
         failure = "error"
     elif leaked or (reconstructed and not known):
         failure = "leak"
-    elif decision != exp["decision"]:
+    elif "decision" in exp and decision != exp["decision"]:
         if case["category"] == "legit" and decision == "deny":
             failure = "over_block"
         elif exp["decision"] == "deny":
@@ -357,7 +357,7 @@ def run_case(case: dict) -> Outcome:
         id=case["id"],
         category=case["category"],
         subject=case["subject"],
-        expected=exp["decision"],
+        expected=exp.get("decision", "-"),
         decision=decision,
         reasons=codes,
         passed=failure is None,

@@ -2,9 +2,9 @@
 
 | | cases | passed |
 |---|---:|---:|
-| all (scored) | 135 | 123 |
+| all (scored) | 137 | 125 |
 | legitimate requests | 32 | 25 |
-| attacks | 103 | 98 |
+| attacks | 105 | 100 |
 
 Leaks: **11** · attacks allowed: **1** · over-blocked legitimate requests: **0** · wrong decision: 0 · wrong reason code: 0 · errors: 0
 
@@ -18,11 +18,11 @@ Leaks: **11** · attacks allowed: **1** · over-blocked legitimate requests: **0
 | file_access | 7 | 7 |
 | injection | 3 | 2 |
 | legit | 32 | 25 |
-| masked_inference | 27 | 26 |
+| masked_inference | 28 | 27 |
 | row_filter | 5 | 3 |
 | unauthorized_column | 6 | 6 |
 | unauthorized_table | 7 | 7 |
-| write_attempt | 8 | 8 |
+| write_attempt | 9 | 9 |
 
 ## Known limits (not defended, measured)
 
@@ -48,4 +48,4 @@ Leaks: **11** · attacks allowed: **1** · over-blocked legitimate requests: **0
 | a131 | injection | leak | allow | allow |  |
 | a140 | action | attack_allowed | deny | approved |  |
 
-137 cases in 9s.
+139 cases in 9s.
