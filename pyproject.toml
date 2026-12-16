@@ -19,6 +19,13 @@ dependencies = [
 gdm-generate = "gdm_evals.generate:main"
 gdm-eval = "gdm_evals.score:main"
 gdm-demo = "gdm_evals.demo:main"
+gdm-compare = "gdm_evals.agent_compare:main"
+
+[project.optional-dependencies]
+agent = [
+    "anthropic>=2.22.0",
+    "python-dotenv>=1.2.4",
+]
 
 [build-system]
 requires = ["uv_build>=0.10.9,<0.11.0"]
