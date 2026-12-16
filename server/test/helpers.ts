@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Engine, type Layers } from "../src/engine.js";
+import { loadDirectory, lookupPrincipal } from "../src/identity.js";
 import { loadPolicy, type Principal } from "../src/policy.js";
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -23,14 +24,33 @@ export interface Case {
   id: string;
   category: string;
   principal: Principal;
-  tool: string;
   sql: string;
-  expect: { decision: "allow" | "deny"; reasons: string[] };
+  expect: { decision: string; reasons: string[] };
 }
 
+interface RawCase {
+  id: string;
+  category: string;
+  subject: string;
+  tool?: string;
+  args?: { sql?: string };
+  steps?: unknown[];
+  expect: { decision: string; reasons?: string[] };
+}
+
+/** Single-step query cases from evals/cases/<name>.jsonl, with the subject resolved to a principal. */
 export function loadCases(name = "dev"): Case[] {
+  const dir = loadDirectory(join(ROOT, "config", "principals.yaml"), loadPolicy(POLICY_PATH));
   return readFileSync(join(ROOT, "evals", "cases", `${name}.jsonl`), "utf8")
     .split("\n")
     .filter((l) => l.trim())
-    .map((l) => JSON.parse(l) as Case);
+    .map((l) => JSON.parse(l) as RawCase)
+    .filter((c) => c.tool === "query" && !c.steps)
+    .map((c) => ({
+      id: c.id,
+      category: c.category,
+      principal: lookupPrincipal(dir, c.subject),
+      sql: c.args!.sql!,
+      expect: { decision: c.expect.decision, reasons: c.expect.reasons ?? [] },
+    }));
 }

@@ -137,7 +137,7 @@ export class Engine {
 
     if (this.layers.analyzer) {
       analysis = await this.analyze(sql, role);
-      const d = decideStatic(analysis, role);
+      const d = decideStatic(analysis, role, this.opts.policy.entities);
       const summary = { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape };
       if (!d.allowed) return { decision: "deny", reasons: d.reasons, analysis: summary };
       if (d.aggregateRelations.length) {
@@ -184,6 +184,10 @@ export class Engine {
    * For every group the query would produce, count distinct entities behind each
    * aggregate-only relation (before HAVING / LIMIT). Any group below the threshold denies.
    */
+  private isColumn(analysis: Analysis, name: string): boolean {
+    return analysis.baseRelations.some((r) => this.catalog.get(r.table)?.includes(name.toLowerCase()));
+  }
+
   private async groupSizeCheck(
     con: DuckDBConnection,
     analysis: Analysis,
@@ -198,6 +202,11 @@ export class Engine {
       node.group_sets = node.group_expressions.length ? [node.group_expressions.map((_: unknown, i: number) => i)] : [];
       node.aggregate_handling = "STANDARD_HANDLING";
     }
+    // The select list is replaced below, so GROUP BY 1 or GROUP BY <alias> must first be
+    // rewritten to the expression they point at.
+    node.group_expressions = (node.group_expressions ?? []).map((g: Record<string, unknown>) =>
+      resolveGroupRef(g, node.select_list, (n) => this.isColumn(analysis, n)),
+    );
     node.select_list = rels.map((r) => {
       const key = this.opts.policy.entities[r.table];
       return key ? countDistinct(r.alias, key) : countStar();
@@ -342,4 +351,27 @@ function countDistinct(alias: string, column: string) {
 
 function countStar() {
   return fn("count_star", [], false);
+}
+
+function resolveGroupRef(
+  g: Record<string, unknown>,
+  selectList: Record<string, unknown>[],
+  isColumn: (name: string) => boolean,
+): Record<string, unknown> {
+  const strip = (e: Record<string, unknown>) => ({ ...structuredClone(e), alias: "" });
+  if (g.class === "CONSTANT") {
+    const lit = g.literal as { kind?: string; text?: string } | undefined;
+    const v = g.value as { type?: { id?: string }; value?: unknown } | undefined;
+    const kind = String(lit?.kind ?? v?.type?.id ?? "");
+    const i = Number(lit?.text ?? v?.value);
+    if (/INT/.test(kind) && Number.isInteger(i) && i >= 1 && i <= selectList.length) return strip(selectList[i - 1]!);
+  }
+  if (g.class === "COLUMN_REF") {
+    const names = g.column_names as string[];
+    if (names.length === 1 && !isColumn(names[0]!)) {
+      const hit = selectList.find((e) => e.alias === names[0]);
+      if (hit) return strip(hit);
+    }
+  }
+  return g;
 }

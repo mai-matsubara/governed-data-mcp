@@ -40,6 +40,7 @@ export type IssueCode =
   | "UNKNOWN_COLUMN"
   | "SCHEMA_NOT_ALLOWED"
   | "TABLE_FUNCTION_NOT_ALLOWED"
+  | "FUNCTION_NOT_ALLOWED"
   | "UNSUPPORTED_SQL";
 
 export interface Issue {
@@ -94,6 +95,9 @@ export const AGGREGATE_FUNCTIONS = new Set([
   "bool_or", "approx_count_distinct", "approx_quantile", "histogram", "product", "fsum",
   "kurtosis", "skewness", "entropy", "corr", "covar_pop", "covar_samp",
 ]);
+
+/** Scalar functions that expose the server's environment or configuration. */
+export const DENIED_FUNCTIONS = new Set(["getenv", "current_setting", "which_secret", "current_schemas", "pg_get_viewdef"]);
 
 const ALLOWED_SCHEMAS = new Set(["", "main"]);
 const ALLOWED_CATALOGS = new Set(["", "memory"]);
@@ -453,6 +457,7 @@ class Analyzer {
       case "FUNCTION": {
         if (e.filter) this.shape.aggregateFilters++;
         const name = String(e.function_name ?? "function").toLowerCase();
+        if (DENIED_FUNCTIONS.has(name)) this.issue("FUNCTION_NOT_ALLOWED", name);
         return this.children(e, scope, [...path, name], ctes);
       }
       case "WINDOW": {

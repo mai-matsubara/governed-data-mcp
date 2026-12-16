@@ -36,7 +36,12 @@ export interface StaticDecision {
   aggregateRelations: { relId: number; alias: string; table: string }[];
 }
 
-export function decideStatic(analysis: Analysis, role: RolePolicy): StaticDecision {
+/**
+ * @param entityKeys table -> its key column (policy.entities). Grouping by a bare masked column is
+ * allowed only when the same relation is also grouped by its key: the groups are then one entity
+ * each, so the masked column adds nothing (GROUP BY customer_id, full_name).
+ */
+export function decideStatic(analysis: Analysis, role: RolePolicy, entityKeys: Record<string, string> = {}): StaticDecision {
   const reasons: Reason[] = [];
   const add = (r: Reason) => {
     if (!reasons.some((x) => x.code === r.code && x.table === r.table && x.column === r.column && x.clause === r.clause)) {
@@ -60,6 +65,7 @@ export function decideStatic(analysis: Analysis, role: RolePolicy): StaticDecisi
     if (mode === "deny") {
       add({ code: "COLUMN_NOT_ALLOWED", message: `column ${u.table}.${u.column} is not available to this role`, ...where });
     } else if (mode === "mask") {
+      if (u.clause === "group" && u.path.length === 0 && groupedByKey(analysis, u, entityKeys)) continue;
       const r = maskedViolation(u);
       if (r) add({ ...r, ...where });
     } else if (mode === "aggregate_only") {
@@ -107,4 +113,12 @@ function maskedViolation(u: ColumnUse): Omit<Reason, "table" | "column" | "claus
     };
   }
   return null;
+}
+
+function groupedByKey(a: Analysis, u: ColumnUse, entityKeys: Record<string, string>): boolean {
+  const key = entityKeys[u.table];
+  return (
+    !!key &&
+    a.uses.some((k) => k.relId === u.relId && k.column === key && k.clause === "group" && k.path.length === 0)
+  );
 }
