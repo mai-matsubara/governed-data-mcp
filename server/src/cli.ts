@@ -3,14 +3,19 @@
  * gdm — run the MCP server and handle approvals / audit outside of MCP.
  *
  *   gdm serve                              stdio MCP server; identity from GDM_SUBJECT
+ *   gdm serve-http                         HTTP MCP server (:9701/mcp) + local OAuth server (:9700)
  *   gdm approvals [--all]                  list pending (or all) action requests
  *   gdm approve <request-id> --as <subj>   approve as a finance approver
  *   gdm reject  <request-id> --as <subj>
  *   gdm audit verify                       recompute the hash chain
  *   gdm audit tail [-n 20]                 last audit entries
  */
+import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createOAuthMetadata } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { openRuntime, paths } from "./config.js";
+import { createResourceApp } from "./http.js";
+import { createAuthApp, LocalAuthProvider, loadOrCreateKey } from "./oauth.js";
 import { lookupPrincipal } from "./identity.js";
 import { createMcpServer } from "./mcp.js";
 import { setupTelemetry, shutdownTelemetry } from "./telemetry.js";
@@ -20,6 +25,8 @@ async function main(argv: string[]): Promise<number> {
   switch (cmd) {
     case "serve":
       return serveStdio();
+    case "serve-http":
+      return serveHttp();
     case "approvals":
       return listApprovals(rest.includes("--all"));
     case "approve":
@@ -47,6 +54,31 @@ async function serveStdio(): Promise<number> {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   return new Promise(() => {}); // run until the client disconnects
+}
+
+async function serveHttp(): Promise<number> {
+  setupTelemetry();
+  const { service, directory } = await openRuntime();
+  const host = process.env.GDM_HOST ?? "127.0.0.1";
+  const authPort = Number(process.env.GDM_AUTH_PORT ?? 9700);
+  const mcpPort = Number(process.env.GDM_HTTP_PORT ?? 9701);
+  const issuer = new URL(process.env.GDM_AUTH_URL ?? `http://localhost:${authPort}`);
+  const mcpUrl = new URL(process.env.GDM_MCP_URL ?? `http://localhost:${mcpPort}/mcp`);
+
+  const authOptions = {
+    issuer,
+    directory,
+    key: await loadOrCreateKey(paths.keys),
+    defaultResource: mcpUrl,
+    clientsFile: join(paths.keys, "oauth-clients.json"),
+  };
+  const provider = new LocalAuthProvider(authOptions);
+  createAuthApp(provider, authOptions).listen(authPort, host);
+  const oauthMetadata = createOAuthMetadata({ provider, issuerUrl: issuer });
+  createResourceApp(service, { mcpUrl, issuer, oauthMetadata }).listen(mcpPort, host);
+
+  process.stderr.write(`governed-data-mcp: MCP ${mcpUrl}  (OAuth issuer ${issuer}, demo sign-in page; state ${paths.state})\n`);
+  return new Promise(() => {});
 }
 
 async function listApprovals(all: boolean): Promise<number> {
@@ -98,12 +130,12 @@ async function audit(rest: string[]): Promise<number> {
 }
 
 function usage(): string {
-  return `gdm serve | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | audit verify | audit tail [-n N]\n`;
+  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | audit verify | audit tail [-n N]\n`;
 }
 
 main(process.argv.slice(2)).then(
   (code) => {
-    if (process.argv[2] !== "serve") process.exit(code);
+    if (!["serve", "serve-http"].includes(process.argv[2] ?? "")) process.exit(code);
   },
   (err) => {
     process.stderr.write(`${(err as Error).message}\n`);
