@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Policy-enforcing MCP server over synthetic internal data",
   "scripts": {
-    "build": "tsc -p .",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p . --noEmit",
     "test": "vitest run",
     "gdm": "tsx src/cli.ts",
