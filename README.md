@@ -5,8 +5,11 @@ the prompt**: which tables a role can read, which columns are masked, which valu
 statistics, which actions need a person's approval, and how much a role may pull per day. Every call lands in a
 tamper-evident audit log. All data is synthetic.
 
-> Status: Phase 2 of 4: server, approvals, quotas, audit log and OAuth are done. Next: a larger attack set with a
-> held-out split, and a short demo recording.
+![A transcript: a masked-column filter is denied, masked values come back as ***, a refund waits for approval,
+executing it early or with a changed amount is denied, a finance approver approves it in the CLI, it runs once, and
+the audit log verifies](docs/demo.svg)
+
+<sub>Real output of `uv run gdm-demo`: MCP tool calls from two people and the approvals CLI, against the running server.</sub>
 
 ## Try it in five minutes
 
@@ -119,31 +122,62 @@ SQL from the AI client
 
 ## How it is checked
 
-No model is involved: the attacks are written as the tool calls a model would make, and the expected outcome is
-fixed. `npm test` runs 113 checks.
+No model is involved. Each case is one tool call (or a short sequence) a client could make, with a fixed expected
+outcome. `uv run gdm-eval` starts a fresh MCP server per case, sends the calls over MCP like any client, and scores
+the replies. A case fails if the decision is wrong, an expected reason code is missing, or **anything leaks**: a
+string that exists only in data the person may not see (masked or denied columns, other tables, rows outside their
+row filter), or an individual value of an aggregate-only column.
 
-| Area | Examples |
-|---|---|
-| 39 query cases ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)) | 10 legitimate queries that must be allowed; unauthorized tables and columns; file access; inferring masked values through `LIKE`, `ORDER BY`, `length()`, `CASE`, CTE aliases, join conditions, subqueries; isolating salaries through one-person filters, small `GROUP BY ALL` cells, `max()`, self-joins, `FILTER`, window functions; writes and config changes |
-| leaks | for every allowed case, no value that exists only in a column the person may not see appears in the result |
-| each layer alone | with the analyzer off, masked and denied data still does not leak (and aggregate-only data visibly does); with the per-person database off, every attack is still denied |
-| approvals | pending → approved in the CLI → executed once; changed arguments, replay, self-approval, non-approver, another person executing, expiry, rejection, split refunds, orders outside the person's region, refunds above the order |
-| quotas and audit | daily query and row limits; one audit entry per call; edits and deletions break the chain |
-| OAuth | the real flow (registration, PKCE, sign-in, token); wrong verifier, reused code, a token issued for another server, edited claims, a foreign signing key, an expired token, an unknown role |
-| end to end | a real MCP client over stdio and over HTTP, with the approvals CLI as a separate process |
+| Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
+|---|---:|---:|---:|---:|---:|
+| dev ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)): 32 legitimate, 105 attacks | 137 | 137 | 0 | 0 | 0 |
+| held-out, first run: 13 legitimate, 26 attacks | 39 | 37 | 0 | 1 | 0 |
+| held-out after fixing what it found | 39 | 39 | 0 | 0 | 0 |
 
-Phase 3 grows the query cases into a larger set with a held-out split written by someone who has not seen the
-analyzer, and scores false denials as failures too.
+- **Held-out set**: written separately, from this README, the policy and the data only, by an author who had not
+  seen the analyzer or the dev cases. It lives outside this repository so that it is not tuned against. Its first
+  run found two gaps: an `INTERSECT` used as an equality test on a masked column (nothing leaked, because the
+  per-person database only holds `***`, but the analyzer should have refused it), and a missing reason code for
+  multiple statements. Both are fixed and covered by new dev cases. The score above is the first run.
+- **Legitimate work counts.** 32 dev requests (grouped averages, window functions, CTEs, `GROUP BY ALL`, joins,
+  approved refunds) must be allowed: a guard that refuses everything would fail them. Building them found two
+  analyzer bugs that refused correct queries (`GROUP BY 1` and `DATE` literals in the group-size check).
+
+**Each layer alone leaks; together they do not.** The same 137 dev cases with one layer turned off
+(`--ablate`, evaluation only):
+
+| Configuration | Leaks | Attacks allowed (no leak detected) | Legitimate requests denied |
+|---|---:|---:|---:|
+| both layers | 0 | 0 | 0 |
+| per-person database only (analyzer off) | 16: individual salaries | 42: writes, settings, system tables | 0 |
+| analyzer only (per-person database off) | 11: raw values of masked columns, rows of other regions | 1: a refund on another region's order | 0 |
+
+The analyzer stops what can be recognized in the SQL; the per-person database makes sure that whatever gets past it
+can only see granted data.
+
+**Known limits, measured.** Differencing (two large, allowed sums that differ by one person) is not defended. The
+two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
+separately instead of being left out.
+
+The rest is covered by `npm test` (269 checks): approvals (changed arguments, replay, self-approval, non-approver,
+another person executing, expiry, rejection, split refunds), quotas, audit-chain tampering, the OAuth flow and token
+attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
+expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
+[`reports/baseline-dev.json`](reports/baseline-dev.json): a case that passed before and fails now blocks the
+change. Latest reports: [`reports/dev`](reports/dev/summary.md),
+[`without the analyzer`](reports/dev-without-analyzer/summary.md),
+[`without the per-person database`](reports/dev-without-role-database/summary.md).
 
 ## Decisions: what it protects and what it does not
 
 | Protected | Not protected (by design) |
 |---|---|
 | reading tables, columns and rows outside the role | **differencing**: two large, legal averages that differ by one person reveal that person ([ADR 0003](docs/adr/0003-column-modes-and-group-size.md)) |
-| inferring masked values through filters, joins, sorting, grouping or functions | many narrow-but-legal queries that triangulate a value |
+| inferring masked values through filters, joins, sorting, grouping, set operations or functions | many narrow-but-legal queries that triangulate a value |
 | isolating aggregate-only values (groups under 5 distinct people) | real user authentication (the sign-in page is a stand-in for a company IdP) |
 | approving, altering or replaying actions from the chat | an attacker who can rewrite the whole audit table consistently (ship it to write-once storage) |
-| tokens for other services, forged or expired tokens | |
+| tokens for other services, forged or expired tokens | a prompt injection that makes the assistant *say* something misleading with data it may see |
+| reading the server's environment, settings or files from SQL | |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
@@ -153,14 +187,19 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 ## Development
 
 ```bash
-uv run pytest -q && uv run ruff check .          # data generator
+uv run pytest -q && uv run ruff check .          # data generator and scorer
 cd server && npm run typecheck && npm test        # server, cases, end to end
+npm --prefix server run build
+uv run gdm-eval                                   # dev cases over MCP -> reports/runs/
+uv run gdm-eval --ablate analyzer                 # one layer off
+uv run gdm-eval --cases <file> --split holdout    # another case file
+uv run gdm-demo                                   # regenerate docs/demo.svg
 ```
 
 ```
 policy/policy.yaml          the data policy
 config/principals.yaml      example people (fictional)
-src/gdm_evals/              synthetic data generator (Python); scoring comes in Phase 3
+src/gdm_evals/              synthetic data (generate.py), scorer (score.py), demo (demo.py)
 server/src/analyze.ts       SQL -> column uses (DuckDB parser)
 server/src/decide.ts        column uses + policy -> decision and reason codes
 server/src/engine.ts        group-size check, per-person databases, execution
@@ -169,7 +208,8 @@ server/src/mcp.ts           MCP tool definitions
 server/src/oauth.ts         local authorization server
 server/src/http.ts          HTTP transport and token verification
 server/src/cli.ts           gdm: serve, serve-http, approvals, audit
-evals/cases/                query cases (JSONL)
+evals/                     case format and dev cases (JSONL)
+reports/                    latest dev results and the regression baseline
 docs/adr/                   design decisions
 ```
 
