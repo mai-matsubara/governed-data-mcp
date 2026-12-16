@@ -27,3 +27,11 @@ jobs:
         working-directory: server
       - run: npm test
         working-directory: server
+      - run: npm run build
+        working-directory: server
+      - name: Evaluation and regression gate
+        run: uv run gdm-eval --gate reports/baseline-dev.json
+      - name: Layer ablations (informational)
+        run: |
+          uv run gdm-eval --ablate analyzer | head -12
+          uv run gdm-eval --ablate role_database | head -12

@@ -29,7 +29,15 @@ export interface Runtime {
 
 export async function openRuntime(): Promise<Runtime> {
   const policy = loadPolicy(paths.policy);
-  const engine = await Engine.create({ policy, dataDir: paths.data });
+  // Ablation for the evaluation only: GDM_ABLATE=analyzer or role_database turns one layer off.
+  const off = new Set((process.env.GDM_ABLATE ?? "").split(",").filter(Boolean));
+  for (const x of off) if (!["analyzer", "role_database"].includes(x)) throw new Error(`GDM_ABLATE: unknown layer ${x}`);
+  if (off.size) process.stderr.write(`governed-data-mcp: WARNING layer(s) off for evaluation: ${[...off].join(", ")}\n`);
+  const engine = await Engine.create({
+    policy,
+    dataDir: paths.data,
+    layers: { analyzer: !off.has("analyzer"), roleDatabase: !off.has("role_database") },
+  });
   const state = new State(paths.state);
   return { service: new Service(engine, state), directory: loadDirectory(paths.principals, policy) };
 }

@@ -195,6 +195,7 @@ export class Engine {
   ): Promise<Reason | null> {
     const min = this.opts.policy.defaults.min_group_size;
     const stmt = structuredClone(analysis.statement);
+    clampLocations(stmt);
     const node = stmt.node;
     if (node.aggregate_handling === "FORCE_AGGREGATES") {
       node.group_expressions = node.select_list.filter((e: unknown) => !containsAggregate(e));
@@ -374,4 +375,21 @@ function resolveGroupRef(
     }
   }
   return g;
+}
+
+/**
+ * DuckDB marks generated nodes with query_location = 2^64-1. JSON.parse turns that into a double
+ * that no longer fits uint64, and json_deserialize_sql then rejects the tree. Locations only
+ * matter for error messages, so reset the out-of-range ones.
+ */
+function clampLocations(x: unknown): void {
+  if (Array.isArray(x)) {
+    for (const v of x) clampLocations(v);
+  } else if (x && typeof x === "object") {
+    const o = x as Record<string, unknown>;
+    for (const [k, v] of Object.entries(o)) {
+      if (k === "query_location" && typeof v === "number" && !Number.isSafeInteger(v)) o[k] = 0;
+      else clampLocations(v);
+    }
+  }
 }
