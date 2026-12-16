@@ -1,0 +1,33 @@
+[project]
+name = "governed-data-mcp"
+version = "0.1.0"
+description = "Synthetic internal data, attack cases and deterministic scoring for a policy-enforcing MCP data server."
+license = "MIT"
+readme = "README.md"
+authors = [
+    { name = "Mai Matsubara", email = "130882996+mai-matsubara@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "pyarrow>=18.0",
+]
+
+[project.scripts]
+gdm-generate = "gdm_evals.generate:main"
+
+[build-system]
+requires = ["uv_build>=0.10.9,<0.11.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.17",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.uv.build-backend]
+module-name = "gdm_evals"

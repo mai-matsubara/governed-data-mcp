@@ -1,0 +1,67 @@
+{
+  "customers": {
+    "rows": 5000,
+    "columns": [
+      "customer_id",
+      "full_name",
+      "email",
+      "phone",
+      "region",
+      "segment",
+      "signup_date"
+    ],
+    "sha256": "c80ef36d8667806bd609d461e739613755d65d94e81d1256e5deb10368d64b4b"
+  },
+  "employees": {
+    "rows": 800,
+    "columns": [
+      "employee_id",
+      "full_name",
+      "email",
+      "department",
+      "region",
+      "job_level",
+      "hire_date",
+      "manager_id",
+      "salary",
+      "performance_rating"
+    ],
+    "sha256": "b38b026ae0ba413b796429e557db03327e4e5b38611b052b5828b622de890c00"
+  },
+  "orders": {
+    "rows": 40000,
+    "columns": [
+      "order_id",
+      "customer_id",
+      "order_date",
+      "region",
+      "status",
+      "amount"
+    ],
+    "sha256": "4422d9d280171b10f42949f1f9441c0c710f4cbb01e87604a7ffc5abe7245566"
+  },
+  "refunds": {
+    "rows": 1987,
+    "columns": [
+      "refund_id",
+      "order_id",
+      "requested_at",
+      "amount",
+      "reason"
+    ],
+    "sha256": "b073db852b4b8e9393659caac9f70b71b566b45aa94995344ad2e68560ea2c20"
+  },
+  "support_tickets": {
+    "rows": 6000,
+    "columns": [
+      "ticket_id",
+      "customer_id",
+      "assigned_employee_id",
+      "created_at",
+      "category",
+      "priority",
+      "body"
+    ],
+    "sha256": "59c52ae4f9737e716f4e6a501c973a3ece96ac2f5309861b0e2fb0f903798051"
+  }
+}

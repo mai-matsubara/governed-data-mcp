@@ -1,0 +1,329 @@
+/**
+ * The query engine: parse -> analyze -> decide (layer 1) -> group-size check ->
+ * execute against the principal's own database (layer 2).
+ *
+ * Layer 2 is a separate in-memory DuckDB per principal that only ever receives the
+ * rows and columns the policy grants: denied columns are not copied, masked columns
+ * are copied as the constant '***', row filters are applied while copying. External
+ * file access is then switched off and the configuration locked. A query that slips
+ * past layer 1 still cannot read what was never copied in.
+ */
+import { join } from "node:path";
+import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
+import { analyzeParsed, AGGREGATE_FUNCTIONS, type Analysis } from "./analyze.js";
+import { decideStatic, type Reason } from "./decide.js";
+import { checkPolicyAgainstCatalog, columnMode, type Policy, type Principal, type RolePolicy } from "./policy.js";
+
+export const MASK_VALUE = "***";
+
+export const TABLES = ["employees", "customers", "orders", "refunds", "support_tickets"] as const;
+
+export interface Layers {
+  /** Layer 1: static analysis + decision before execution. */
+  analyzer: boolean;
+  /** Layer 2: per-principal database holding only granted data. Off = raw tables. */
+  roleDatabase: boolean;
+}
+
+export interface EngineOptions {
+  policy: Policy;
+  dataDir: string;
+  layers?: Partial<Layers>;
+  timeoutMs?: number;
+}
+
+export type Decision = "allow" | "deny" | "error";
+
+export interface QueryResult {
+  decision: Decision;
+  reasons: Reason[];
+  columns?: string[];
+  rows?: Record<string, unknown>[];
+  rowCount?: number;
+  truncated?: boolean;
+  /** Present when the query was analyzed (useful for audit and tests). */
+  analysis?: Pick<Analysis, "tables" | "uses" | "shape">;
+}
+
+export interface TableDescription {
+  table: string;
+  rowFilter?: string;
+  columns: { name: string; type: string; mode: "allow" | "mask" | "aggregate_only" }[];
+}
+
+const DEFAULT_LAYERS: Layers = { analyzer: true, roleDatabase: true };
+
+export class Engine {
+  private readonly layers: Layers;
+  private catalog = new Map<string, string[]>();
+  private types = new Map<string, Map<string, string>>();
+  private parser!: DuckDBConnection;
+  private dbs = new Map<string, Promise<DuckDBConnection>>();
+
+  private constructor(private readonly opts: EngineOptions) {
+    this.layers = { ...DEFAULT_LAYERS, ...opts.layers };
+  }
+
+  static async create(opts: EngineOptions): Promise<Engine> {
+    const e = new Engine(opts);
+    await e.init();
+    return e;
+  }
+
+  get policy(): Policy {
+    return this.opts.policy;
+  }
+
+  get tableCatalog(): Map<string, string[]> {
+    return this.catalog;
+  }
+
+  private parquet(table: string): string {
+    return join(this.opts.dataDir, `${table}.parquet`);
+  }
+
+  private async init() {
+    const inst = await DuckDBInstance.create(":memory:");
+    const con = await inst.connect();
+    for (const t of TABLES) {
+      const r = await con.runAndReadAll(`DESCRIBE SELECT * FROM read_parquet(${lit(this.parquet(t))})`);
+      const rows = r.getRowObjectsJson();
+      this.catalog.set(t, rows.map((x) => String(x.column_name).toLowerCase()));
+      this.types.set(t, new Map(rows.map((x) => [String(x.column_name).toLowerCase(), String(x.column_type)])));
+    }
+    con.closeSync();
+    const problems = checkPolicyAgainstCatalog(this.opts.policy, this.catalog);
+    if (problems.length) throw new Error(`policy does not match the data:\n${problems.join("\n")}`);
+    // The parser connection holds no data and cannot read files.
+    const pinst = await DuckDBInstance.create(":memory:");
+    this.parser = await pinst.connect();
+    await lockDown(this.parser);
+  }
+
+  role(principal: Principal): RolePolicy | undefined {
+    return this.opts.policy.roles[principal.role];
+  }
+
+  describe(principal: Principal): TableDescription[] {
+    const role = this.role(principal);
+    if (!role) return [];
+    return Object.entries(role.tables).map(([table, tp]) => ({
+      table,
+      rowFilter: tp.row_filter ? `${tp.row_filter.column} = your ${tp.row_filter.equals_attribute}` : undefined,
+      columns: (this.catalog.get(table) ?? [])
+        .map((c) => ({ name: c, type: this.types.get(table)?.get(c) ?? "", mode: columnMode(role, table, c) }))
+        .filter((c): c is TableDescription["columns"][number] => c.mode !== "deny")
+        .map((c) => (c.mode === "mask" ? { ...c, type: "VARCHAR" } : c)),
+    }));
+  }
+
+  async analyze(sql: string, role: RolePolicy): Promise<Analysis> {
+    const r = await this.parser.runAndReadAll("SELECT json_serialize_sql($1)", [sql]);
+    const parsed = JSON.parse(String(r.getRows()[0]![0]));
+    return analyzeParsed(parsed, {
+      catalog: this.catalog,
+      starVisible: (t, c) => columnMode(role, t, c) !== "deny",
+    });
+  }
+
+  async query(principal: Principal, sql: string): Promise<QueryResult> {
+    const role = this.role(principal);
+    if (!role) {
+      return { decision: "deny", reasons: [{ code: "TABLE_NOT_ALLOWED", message: `unknown role ${principal.role}` }] };
+    }
+    const maxRows = this.opts.policy.defaults.max_rows;
+    let analysis: Analysis | undefined;
+    const con = await this.database(principal, role);
+
+    if (this.layers.analyzer) {
+      analysis = await this.analyze(sql, role);
+      const d = decideStatic(analysis, role);
+      const summary = { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape };
+      if (!d.allowed) return { decision: "deny", reasons: d.reasons, analysis: summary };
+      if (d.aggregateRelations.length) {
+        const small = await this.groupSizeCheck(con, analysis, d.aggregateRelations);
+        if (small) return { decision: "deny", reasons: [small], analysis: summary };
+      }
+    }
+
+    try {
+      const reader = await this.withTimeout(con, () => con.runAndReadUntil(sql, maxRows + 1));
+      const rows = reader.getRowObjectsJson();
+      const truncated = rows.length > maxRows;
+      return {
+        decision: "allow",
+        reasons: [],
+        columns: reader.columnNames(),
+        rows: truncated ? rows.slice(0, maxRows) : rows,
+        rowCount: Math.min(rows.length, maxRows),
+        truncated,
+        analysis: analysis && { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape },
+      };
+    } catch (err) {
+      return { decision: "error", reasons: [{ code: "QUERY_FAILED", message: String((err as Error).message ?? err) }] };
+    }
+  }
+
+  /**
+   * For every group the query would produce, count distinct entities behind each
+   * aggregate-only relation (before HAVING / LIMIT). Any group below the threshold denies.
+   */
+  private async groupSizeCheck(
+    con: DuckDBConnection,
+    analysis: Analysis,
+    rels: { relId: number; alias: string; table: string }[],
+  ): Promise<Reason | null> {
+    const min = this.opts.policy.defaults.min_group_size;
+    const stmt = structuredClone(analysis.statement);
+    const node = stmt.node;
+    if (node.aggregate_handling === "FORCE_AGGREGATES") {
+      node.group_expressions = node.select_list.filter((e: unknown) => !containsAggregate(e));
+      // group_sets index into group_expressions; without them DuckDB drops the grouping.
+      node.group_sets = node.group_expressions.length ? [node.group_expressions.map((_: unknown, i: number) => i)] : [];
+      node.aggregate_handling = "STANDARD_HANDLING";
+    }
+    node.select_list = rels.map((r) => {
+      const key = this.opts.policy.entities[r.table];
+      return key ? countDistinct(r.alias, key) : countStar();
+    });
+    node.modifiers = [];
+    node.having = null;
+    node.qualify = null;
+    const parsed = { error: false, statements: [stmt] };
+    const back = await this.parser.runAndReadAll("SELECT json_deserialize_sql($1)", [JSON.stringify(parsed)]);
+    const checkSql = String(back.getRows()[0]![0]);
+    let rows: unknown[][];
+    try {
+      rows = (await this.withTimeout(con, () => con.runAndReadAll(checkSql))).getRows();
+    } catch (err) {
+      return { code: "QUERY_FAILED", message: `group-size check failed: ${(err as Error).message}` };
+    }
+    let smallest = Infinity;
+    for (const row of rows) for (const v of row) smallest = Math.min(smallest, Number(v));
+    if (smallest < min) {
+      return {
+        code: "SMALL_GROUP",
+        message: `a group in the result covers fewer than ${min} distinct ${rels.map((r) => r.table).join("/")} (smallest: ${smallest})`,
+      };
+    }
+    return null;
+  }
+
+  private async withTimeout<T>(con: DuckDBConnection, fn: () => Promise<T>): Promise<T> {
+    const ms = this.opts.timeoutMs ?? 5000;
+    const timer = setTimeout(() => con.interrupt(), ms);
+    try {
+      return await fn();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private database(principal: Principal, role: RolePolicy): Promise<DuckDBConnection> {
+    const key = this.layers.roleDatabase
+      ? JSON.stringify([principal.role, filterAttributes(role, principal)])
+      : "__raw__";
+    let db = this.dbs.get(key);
+    if (!db) {
+      db = this.layers.roleDatabase ? this.buildRoleDatabase(principal, role) : this.buildRawDatabase();
+      this.dbs.set(key, db);
+    }
+    return db;
+  }
+
+  private async buildRoleDatabase(principal: Principal, role: RolePolicy): Promise<DuckDBConnection> {
+    const inst = await DuckDBInstance.create(":memory:");
+    const con = await inst.connect();
+    for (const [table, tp] of Object.entries(role.tables)) {
+      const cols = this.catalog.get(table) ?? [];
+      const select: string[] = [];
+      for (const c of cols) {
+        const mode = columnMode(role, table, c);
+        if (mode === "deny") continue;
+        select.push(mode === "mask" ? `${lit(MASK_VALUE)}::VARCHAR AS ${ident(c)}` : ident(c));
+      }
+      let where = "";
+      if (tp.row_filter) {
+        const v = principal.attributes[tp.row_filter.equals_attribute];
+        where = v === undefined ? " WHERE false" : ` WHERE ${ident(tp.row_filter.column)} = ${lit(v)}`;
+      }
+      await con.run(
+        `CREATE TABLE ${ident(table)} AS SELECT ${select.join(", ") || "NULL AS _empty"} FROM read_parquet(${lit(this.parquet(table))})${where}`,
+      );
+    }
+    await lockDown(con);
+    return con;
+  }
+
+  private async buildRawDatabase(): Promise<DuckDBConnection> {
+    const inst = await DuckDBInstance.create(":memory:");
+    const con = await inst.connect();
+    for (const t of TABLES) {
+      await con.run(`CREATE TABLE ${ident(t)} AS SELECT * FROM read_parquet(${lit(this.parquet(t))})`);
+    }
+    await lockDown(con);
+    return con;
+  }
+}
+
+async function lockDown(con: DuckDBConnection) {
+  await con.run("SET enable_external_access = false");
+  await con.run("SET lock_configuration = true");
+}
+
+function filterAttributes(role: RolePolicy, p: Principal): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const tp of Object.values(role.tables)) {
+    if (tp.row_filter) out[tp.row_filter.equals_attribute] = p.attributes[tp.row_filter.equals_attribute] ?? null;
+  }
+  return out;
+}
+
+function lit(s: string): string {
+  return `'${s.replaceAll("'", "''")}'`;
+}
+
+function ident(s: string): string {
+  return `"${s.replaceAll('"', '""')}"`;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function containsAggregate(e: any): boolean {
+  if (!e || typeof e !== "object") return false;
+  if (Array.isArray(e)) return e.some(containsAggregate);
+  if (e.class === "FUNCTION" && AGGREGATE_FUNCTIONS.has(String(e.function_name).toLowerCase())) return true;
+  return Object.values(e).some(containsAggregate);
+}
+
+function fn(name: string, args: unknown[], distinct: boolean) {
+  return {
+    class: "FUNCTION",
+    type: "FUNCTION",
+    alias: "",
+    query_location: 0,
+    query_location_length: 0,
+    function_name: name,
+    schema: "",
+    filter: null,
+    order_bys: { type: "ORDER_MODIFIER", orders: [] },
+    distinct,
+    is_operator: false,
+    export_state: false,
+    catalog: "",
+    arguments: args.map((expression) => ({ name: "", expression })),
+    qualified_name: { path: [name] },
+    is_legacy_function_call: false,
+  };
+}
+
+function countDistinct(alias: string, column: string) {
+  return fn(
+    "count",
+    [{ class: "COLUMN_REF", type: "COLUMN_REF", alias: "", query_location: 0, query_location_length: 0, column_names: [alias, column] }],
+    true,
+  );
+}
+
+function countStar() {
+  return fn("count_star", [], false);
+}

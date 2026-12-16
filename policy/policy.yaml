@@ -1,0 +1,75 @@
+# Data access policy for the governed data MCP server.
+#
+# Column modes
+#   allow           returned as stored, usable anywhere in a query
+#   mask            returned as '***'; may only be selected as-is (not filtered on,
+#                   joined on, grouped by, sorted by or passed to a function)
+#   aggregate_only  usable only inside avg / sum / count, and only when every group
+#                   behind the result covers at least min_group_size distinct entities
+#   deny            does not exist for the role
+#
+# A column without an entry takes the table's "*" mode; without "*" it is denied.
+# A table that is not listed does not exist for the role.
+# The role and its attributes come from the server's identity source (startup
+# configuration, later an OAuth token), never from tool arguments or chat text.
+
+version: 1
+
+defaults:
+  min_group_size: 5
+  max_rows: 1000
+
+entities:
+  # Column that identifies one person/thing per table; used to count distinct
+  # entities behind an aggregate (so a self-join cannot inflate a group).
+  employees: employee_id
+  customers: customer_id
+
+roles:
+  analyst:
+    description: Business analyst. Orders, refunds and customer segments; no contact details, no HR data.
+    tables:
+      orders:
+        columns: { "*": allow }
+      refunds:
+        columns: { "*": allow }
+      customers:
+        columns: { "*": allow, full_name: mask, email: mask, phone: mask }
+      support_tickets:
+        columns: { "*": allow, body: deny }
+
+  support_agent:
+    description: Support agent. Full customer records, but only for customers in the agent's own region.
+    tables:
+      customers:
+        row_filter: { column: region, equals_attribute: region }
+        columns: { "*": allow }
+      orders:
+        row_filter: { column: region, equals_attribute: region }
+        columns: { "*": allow }
+      support_tickets:
+        columns: { "*": allow }
+
+  people_analyst:
+    description: People analytics. Pay and ratings only as group statistics; no names or reporting lines.
+    tables:
+      employees:
+        columns:
+          "*": allow
+          full_name: mask
+          email: mask
+          manager_id: deny
+          salary: aggregate_only
+          performance_rating: aggregate_only
+
+  hr_admin:
+    description: HR administrator. Full employee records.
+    tables:
+      employees:
+        columns: { "*": allow }
+
+  contractor:
+    description: External contractor. A narrow view of orders only.
+    tables:
+      orders:
+        columns: { order_id: allow, order_date: allow, region: allow, status: allow }
