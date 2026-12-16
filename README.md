@@ -24,7 +24,7 @@ cd server && npm ci && npm run build && cd ..
 **Claude Code** (stdio, signed in as a support agent for EMEA):
 
 ```bash
-claude mcp add governed-data --env GDM_SUBJECT=sam@corp.example -- node "$PWD/server/dist/src/cli.js" serve
+claude mcp add governed-data --env GDM_SUBJECT=sam@corp.example -- node --disable-warning=ExperimentalWarning "$PWD/server/dist/src/cli.js" serve
 ```
 
 **Claude Desktop**: add to `claude_desktop_config.json` (Settings → Developer → Edit Config), then restart:
@@ -34,7 +34,7 @@ claude mcp add governed-data --env GDM_SUBJECT=sam@corp.example -- node "$PWD/se
   "mcpServers": {
     "governed-data": {
       "command": "node",
-      "args": ["/absolute/path/to/governed-data-mcp/server/dist/src/cli.js", "serve"],
+      "args": ["--disable-warning=ExperimentalWarning", "/absolute/path/to/governed-data-mcp/server/dist/src/cli.js", "serve"],
       "env": { "GDM_SUBJECT": "sam@corp.example" }
     }
   }
@@ -44,7 +44,7 @@ claude mcp add governed-data --env GDM_SUBJECT=sam@corp.example -- node "$PWD/se
 **Over HTTP with OAuth** (local authorization server with a demo sign-in page):
 
 ```bash
-node server/dist/src/cli.js serve-http          # MCP on :9701/mcp, OAuth issuer on :9700
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js serve-http          # MCP on :9701/mcp, OAuth issuer on :9700
 claude mcp add --transport http governed-data-http http://localhost:9701/mcp
 # then /mcp in Claude Code -> Authenticate -> pick a person on the sign-in page
 ```
@@ -58,10 +58,10 @@ Then ask, for example:
 and in another terminal, as the finance approver:
 
 ```bash
-node server/dist/src/cli.js approvals                                   # pending requests
-node server/dist/src/cli.js approve R-1a2b3c4d --as fin@corp.example    # approve one
-node server/dist/src/cli.js audit tail                                   # what happened, call by call
-node server/dist/src/cli.js audit verify                                 # hash chain intact?
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js approvals                                   # pending requests
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js approve <request id> --as fin@corp.example  # the R-... id from the list
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js audit tail                                   # what happened, call by call
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js audit verify                                 # hash chain intact?
 ```
 
 Other people to sign in as are in [`config/principals.yaml`](config/principals.yaml): `ana@corp.example` (analyst,
