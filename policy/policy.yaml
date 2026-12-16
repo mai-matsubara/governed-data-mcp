@@ -11,7 +11,8 @@
 # A column without an entry takes the table's "*" mode; without "*" it is denied.
 # A table that is not listed does not exist for the role.
 # The role and its attributes come from the server's identity source (startup
-# configuration, later an OAuth token), never from tool arguments or chat text.
+# configuration on stdio, a verified OAuth token on HTTP), never from tool
+# arguments or chat text.
 
 version: 1
 
