@@ -1,0 +1,12 @@
+# Example people. The identity source (stdio: GDM_SUBJECT; HTTP: the local
+# authorization server's tokens) maps a subject to a role and attributes.
+# Everything here is fictional.
+principals:
+  ana@corp.example:     { role: analyst }
+  sam@corp.example:     { role: support_agent, attributes: { region: EMEA } }
+  sky@corp.example:     { role: support_agent, attributes: { region: NA-West } }
+  pat@corp.example:     { role: people_analyst }
+  harper@corp.example:  { role: hr_admin }
+  cory@vendor.example:  { role: contractor }
+  fin@corp.example:     { role: finance_approver }
+  fiona@corp.example:   { role: finance_approver }

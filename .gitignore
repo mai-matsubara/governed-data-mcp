@@ -9,3 +9,4 @@ data/*.parquet
 node_modules/
 server/dist/
 reports/runs/
+var/

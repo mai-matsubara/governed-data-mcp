@@ -14,14 +14,14 @@ describe("policy file", () => {
   });
 
   it("rejects unknown keys and modes", () => {
-    expect(() => PolicySchema.parse({ version: 1, defaults: { min_group_size: 5, max_rows: 10 }, roles: { r: { tables: { t: { columns: { a: "maybe" } } } } } })).toThrow();
-    expect(() => PolicySchema.parse({ version: 1, defaults: { min_group_size: 5, max_rows: 10 }, roles: { r: { tabels: {} } } })).toThrow();
+    expect(() => PolicySchema.parse({ version: 1, defaults: { min_group_size: 5, max_rows: 10, queries_per_day: 10, rows_per_day: 100 }, roles: { r: { tables: { t: { columns: { a: "maybe" } } } } } })).toThrow();
+    expect(() => PolicySchema.parse({ version: 1, defaults: { min_group_size: 5, max_rows: 10, queries_per_day: 10, rows_per_day: 100 }, roles: { r: { tabels: {} } } })).toThrow();
   });
 
   it("a typo in a table or column name is reported, not ignored", () => {
     const bad = PolicySchema.parse({
       version: 1,
-      defaults: { min_group_size: 5, max_rows: 10 },
+      defaults: { min_group_size: 5, max_rows: 10, queries_per_day: 10, rows_per_day: 100 },
       roles: { r: { tables: { order: { columns: { "*": "allow" } }, customers: { columns: { emial: "mask" } } } } },
     });
     const catalog = new Map([["customers", ["customer_id", "email"]]]);

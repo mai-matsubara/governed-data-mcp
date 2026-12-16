@@ -165,6 +165,22 @@ export class Engine {
   }
 
   /**
+   * Server-authored lookup (never client SQL) against the principal's own database,
+   * so it sees exactly the rows and columns the principal is granted.
+   */
+  async lookup(principal: Principal, sql: string, params: (string | number)[]): Promise<Record<string, unknown>[]> {
+    const role = this.role(principal);
+    if (!role) return [];
+    const con = await this.database(principal, role);
+    try {
+      const r = await con.runAndReadAll(sql, params);
+      return r.getRowObjectsJson();
+    } catch {
+      return []; // e.g. the table does not exist for this role
+    }
+  }
+
+  /**
    * For every group the query would produce, count distinct entities behind each
    * aggregate-only relation (before HAVING / LIMIT). Any group below the threshold denies.
    */

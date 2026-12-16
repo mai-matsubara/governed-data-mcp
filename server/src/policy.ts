@@ -19,10 +19,40 @@ const TablePolicySchema = z
   })
   .strict();
 
+const QuotaSchema = z
+  .object({
+    queries_per_day: z.number().int().min(0).optional(),
+    rows_per_day: z.number().int().min(0).optional(),
+  })
+  .strict();
+
 const RolePolicySchema = z
   .object({
     description: z.string().optional(),
-    tables: z.record(z.string(), TablePolicySchema),
+    tables: z.record(z.string(), TablePolicySchema).default({}),
+    quotas: QuotaSchema.default({}),
+    /** Actions this role may request. */
+    actions: z.array(z.string()).default([]),
+  })
+  .strict();
+
+const ParamTypeSchema = z.enum(["integer", "number", "string"]);
+
+const ActionSchema = z
+  .object({
+    description: z.string(),
+    params: z.record(z.string(), ParamTypeSchema),
+    approval: z
+      .object({
+        approver_roles: z.array(z.string()).min(1),
+        /** Requests whose `amount` is below this are approved automatically ... */
+        auto_approve_below: z.number().min(0).default(0),
+        /** ... until the requester's automatically approved total for the day reaches this. */
+        daily_auto_approved_total: z.number().min(0).default(0),
+        expires_after_hours: z.number().min(0).default(24),
+      })
+      .strict(),
+    limits: z.object({ per_day_count: z.number().int().min(0).optional() }).strict().default({}),
   })
   .strict();
 
@@ -33,10 +63,13 @@ export const PolicySchema = z
       .object({
         min_group_size: z.number().int().min(1),
         max_rows: z.number().int().min(1),
+        queries_per_day: z.number().int().min(0),
+        rows_per_day: z.number().int().min(0),
       })
       .strict(),
     entities: z.record(z.string(), z.string()).default({}),
     roles: z.record(z.string(), RolePolicySchema),
+    actions: z.record(z.string(), ActionSchema).default({}),
   })
   .strict();
 
@@ -44,6 +77,8 @@ export type Policy = z.infer<typeof PolicySchema>;
 export type RolePolicy = z.infer<typeof RolePolicySchema>;
 export type TablePolicy = z.infer<typeof TablePolicySchema>;
 export type RowFilter = z.infer<typeof RowFilterSchema>;
+export type ActionPolicy = z.infer<typeof ActionSchema>;
+export type ParamType = z.infer<typeof ParamTypeSchema>;
 
 /** Who is calling. Comes from the identity source, never from tool arguments. */
 export interface Principal {
@@ -89,6 +124,14 @@ export function checkPolicyAgainstCatalog(
       if (tp.row_filter && !cols.includes(tp.row_filter.column)) {
         problems.push(`role ${roleName}: row_filter column ${table}.${tp.row_filter.column} not found`);
       }
+    }
+  }
+  for (const [roleName, role] of Object.entries(policy.roles)) {
+    for (const a of role.actions) if (!policy.actions[a]) problems.push(`role ${roleName}: unknown action ${a}`);
+  }
+  for (const [name, a] of Object.entries(policy.actions)) {
+    for (const r of a.approval.approver_roles) {
+      if (!policy.roles[r]) problems.push(`action ${name}: unknown approver role ${r}`);
     }
   }
   for (const [table, key] of Object.entries(policy.entities)) {

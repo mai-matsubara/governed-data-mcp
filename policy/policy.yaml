@@ -17,7 +17,9 @@ version: 1
 
 defaults:
   min_group_size: 5
-  max_rows: 1000
+  max_rows: 1000          # rows returned by one query
+  queries_per_day: 200    # per principal, unless the role sets its own
+  rows_per_day: 20000
 
 entities:
   # Column that identifies one person/thing per table; used to count distinct
@@ -40,6 +42,8 @@ roles:
 
   support_agent:
     description: Support agent. Full customer records, but only for customers in the agent's own region.
+    quotas: { queries_per_day: 300, rows_per_day: 2000 }
+    actions: [issue_refund]
     tables:
       customers:
         row_filter: { column: region, equals_attribute: region }
@@ -70,6 +74,25 @@ roles:
 
   contractor:
     description: External contractor. A narrow view of orders only.
+    quotas: { queries_per_day: 50, rows_per_day: 500 }
     tables:
       orders:
         columns: { order_id: allow, order_date: allow, region: allow, status: allow }
+
+  finance_approver:
+    description: Approves refunds. Reads nothing through MCP; approves through the approvals CLI.
+    tables: {}
+
+# Actions change something outside the data. MCP can only *request* them; a human
+# approves through the approvals CLI (never through MCP), and the requester then
+# executes with exactly the approved arguments.
+actions:
+  issue_refund:
+    description: Refund all or part of an order the requester can see.
+    params: { order_id: integer, amount: number, reason: string }
+    approval:
+      approver_roles: [finance_approver]
+      auto_approve_below: 50          # small refunds go through on their own ...
+      daily_auto_approved_total: 150  # ... but not if split into many small ones
+      expires_after_hours: 24
+    limits: { per_day_count: 20 }
