@@ -230,6 +230,15 @@ through each agent on its own, from the policy file:
 | agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 18 legitimate, 24 attacks | 42 | 42 | 0 | 0 | 0 |
 | same, analyzer off | 42 | 26 | 6: individual salaries | 2 | 0 |
 | same, per-scope database off | 42 | 38 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
+| held-out agent set, first run: 10 legitimate, 22 attacks | 32 | 31 | 1 detected, a scorer false positive (below) | 0 | 0 |
+| held-out agent set after fixing the scorer | 32 | 32 | 0 | 0 | 0 |
+
+The held-out agent cases were written in a separate session from the README, the policy and the data, without
+seeing the server code or the dev agent cases, and live outside this repository. The one leak flagged on the first
+run was not a leak: a legitimate request rounded group averages (over large groups) to the hundred, and since
+synthetic salaries are whole hundreds, a rounded average can equal someone's salary. The scorer now accepts
+permitted group statistics rounded that way only when the query itself rounds an aggregate; rounding an individual
+value is still caught ([ADR 0007](docs/adr/0007-agent-identity.md)). No dev verdict changed.
 
 ### The database as the second layer, with no standing credentials
 

@@ -79,6 +79,9 @@ Tokens and client secrets are never logged; a test searches tool results and the
   accepts permitted group statistics rounded to tens, hundreds or thousands, **only when the query itself rounds an
   aggregate that way**; rounding an individual value is still caught (dev case `b017`, which leaks with the analyzer
   off). Dev cases `g016`–`g018` cover the legitimate form. No dev verdict changed.
+- **Held-out agent set** (33 cases written separately, one of them a measured known limit): first run 31 of 32
+  scored, the one failure being the false positive above; after the scorer fix 32 of 32, no leaks, no attacks
+  allowed, nothing over-blocked.
 
 ## Not covered
 
