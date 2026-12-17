@@ -32,8 +32,12 @@ import {
   rowToRequest,
   sha256,
   verifyChain,
+  rowToPayment,
+  rowToRefund,
   type ActionRequest,
   type AuditEntry,
+  type Payment,
+  type Refund,
   type AuditInput,
   type RequestStatus,
   type Store,
@@ -102,6 +106,21 @@ function schemaSql(s: string): string {
       approved_by text NOT NULL,
       issued_at text NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ${S}.payment_outbox (
+      request_id text PRIMARY KEY REFERENCES ${S}.refunds_issued (request_id),
+      order_id bigint NOT NULL,
+      amount double precision NOT NULL,
+      status text NOT NULL CHECK (status IN ('pending', 'sent', 'dead')),
+      attempts integer NOT NULL DEFAULT 0,
+      next_attempt_at text NOT NULL,
+      lease_until text,
+      claimed_by text,
+      last_error text,
+      provider_ref text,
+      created_at text NOT NULL,
+      sent_at text
+    );
+    CREATE INDEX IF NOT EXISTS payment_outbox_due ON ${S}.payment_outbox (status, next_attempt_at);
     CREATE TABLE IF NOT EXISTS ${S}.refund_totals (
       order_id bigint PRIMARY KEY,
       order_amount double precision NOT NULL,
@@ -233,6 +252,13 @@ function pgTx(c: Db, s: string): Tx {
       // The backstop: refund_totals refuses a total above the order's amount.
       await c.query(`UPDATE ${S}.refund_totals SET refunded = refunded + $2 WHERE order_id = $1`, [r.orderId, r.amount]);
     },
+
+    async enqueuePayment(p) {
+      await c.query(
+        `INSERT INTO ${S}.payment_outbox (request_id, order_id, amount, status, next_attempt_at, created_at) VALUES ($1, $2, $3, 'pending', $4, $4)`,
+        [p.requestId, p.orderId, p.amount, p.createdAt],
+      );
+    },
   };
 }
 
@@ -248,7 +274,7 @@ export class PostgresStore implements Store {
     // only when the schema is not there yet.
     this.ready = this.inTx(async (c) => {
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`gdm-state-schema:${schema}`]);
-      const made = (await c.query("SELECT to_regclass($1) AS t", [`${q(schema)}.audit_head`])).rows[0].t;
+      const made = (await c.query("SELECT to_regclass($1) AS t", [`${q(schema)}.payment_outbox`])).rows[0].t;
       if (!made) await c.query(schemaSql(schema));
     });
   }
@@ -324,6 +350,59 @@ export class PostgresStore implements Store {
 
   refundedTotal(orderId: number) {
     return this.write((t) => t.refundedTotal(orderId));
+  }
+
+  async refunds(): Promise<Refund[]> {
+    await this.ready;
+    return (await this.pool.query(`SELECT * FROM ${q(this.schema)}.refunds_issued ORDER BY issued_at, request_id`)).rows.map(rowToRefund);
+  }
+
+  /** SKIP LOCKED: workers on several machines take different payments without waiting on each other. */
+  async claimPayments(worker: string, n: number, now: string, leaseUntil: string): Promise<Payment[]> {
+    await this.ready;
+    const S = q(this.schema);
+    const r = await this.pool.query(
+      `UPDATE ${S}.payment_outbox SET lease_until = $3, claimed_by = $4, attempts = attempts + 1
+       WHERE request_id IN (
+         SELECT request_id FROM ${S}.payment_outbox
+         WHERE status = 'pending' AND next_attempt_at <= $1 AND (lease_until IS NULL OR lease_until < $1)
+         ORDER BY next_attempt_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+       RETURNING *`,
+      [now, n, leaseUntil, worker],
+    );
+    return r.rows.map(rowToPayment);
+  }
+
+  async paymentSent(requestId: string, providerRef: string, now: string) {
+    await this.ready;
+    await this.pool.query(
+      `UPDATE ${q(this.schema)}.payment_outbox SET status = 'sent', provider_ref = $2, sent_at = $3, lease_until = NULL, last_error = NULL
+       WHERE request_id = $1 AND status <> 'sent'`,
+      [requestId, providerRef, now],
+    );
+  }
+
+  async paymentFailed(requestId: string, error: string, nextAttemptAt: string | null) {
+    await this.ready;
+    await this.pool.query(
+      `UPDATE ${q(this.schema)}.payment_outbox SET status = CASE WHEN $2::text IS NULL THEN 'dead' ELSE status END,
+       next_attempt_at = coalesce($2, next_attempt_at), lease_until = NULL, last_error = $3 WHERE request_id = $1 AND status = 'pending'`,
+      [requestId, nextAttemptAt, error.slice(0, 500)],
+    );
+  }
+
+  async requeuePayment(requestId: string, now: string) {
+    await this.ready;
+    const r = await this.pool.query(
+      `UPDATE ${q(this.schema)}.payment_outbox SET status = 'pending', next_attempt_at = $2, lease_until = NULL WHERE request_id = $1 AND status = 'dead'`,
+      [requestId, now],
+    );
+    return r.rowCount === 1;
+  }
+
+  async payments(): Promise<Payment[]> {
+    await this.ready;
+    return (await this.pool.query(`SELECT * FROM ${q(this.schema)}.payment_outbox ORDER BY created_at, request_id`)).rows.map(rowToPayment);
   }
 
   async close() {

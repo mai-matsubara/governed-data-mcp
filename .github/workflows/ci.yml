@@ -67,8 +67,8 @@ jobs:
         working-directory: server
       - run: node --disable-warning=ExperimentalWarning server/dist/src/cli.js pg-setup
       - run: node --disable-warning=ExperimentalWarning server/dist/src/cli.js pg-state-setup
-      - name: Postgres tests (layer 2 alone; shared state; calls sent together; three servers)
-        run: npx vitest run test/pg.test.ts test/pgstate.test.ts test/concurrency.test.ts test/multi-server.test.ts
+      - name: Postgres tests (layer 2 alone; shared state; calls sent together; three servers; payments)
+        run: npx vitest run test/pg.test.ts test/pgstate.test.ts test/concurrency.test.ts test/multi-server.test.ts test/payments.test.ts
         working-directory: server
       - name: Cases on Postgres, with and without the analyzer (informational)
         env:

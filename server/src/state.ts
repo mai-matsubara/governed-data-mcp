@@ -18,8 +18,12 @@ import {
   rowToRequest,
   sha256,
   verifyChain,
+  rowToPayment,
+  rowToRefund,
   type ActionRequest,
   type AuditEntry,
+  type Payment,
+  type Refund,
   type AuditInput,
   type Fields,
   type RequestStatus,
@@ -94,6 +98,21 @@ export class State implements Store {
         rows INTEGER NOT NULL, -- unused since ADR 0011: rows are charged when the query settles
         -- A process that dies mid-query leaves its reservation behind; it stops counting here.
         expires_at TEXT NOT NULL
+      );
+      -- Refunds to send to the payment provider (ADR 0012).
+      CREATE TABLE IF NOT EXISTS payment_outbox (
+        request_id TEXT PRIMARY KEY,
+        order_id INTEGER NOT NULL,
+        amount REAL NOT NULL,
+        status TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        lease_until TEXT,
+        claimed_by TEXT,
+        last_error TEXT,
+        provider_ref TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
       );
       CREATE TABLE IF NOT EXISTS refunds_issued (
         request_id TEXT PRIMARY KEY,
@@ -202,6 +221,57 @@ export class State implements Store {
   refundedTotal(orderId: number): Promise<number> {
     return this.serial(() => this.tx.refundedTotal(orderId));
   }
+
+  refunds(): Promise<Refund[]> {
+    return this.serial(() => (this.db.prepare("SELECT * FROM refunds_issued ORDER BY issued_at, request_id").all() as Record<string, unknown>[]).map(rowToRefund));
+  }
+
+  claimPayments(worker: string, n: number, now: string, leaseUntil: string): Promise<Payment[]> {
+    return this.write(async () => {
+      const due = this.db
+        .prepare(
+          `SELECT request_id FROM payment_outbox WHERE status = 'pending' AND next_attempt_at <= ? AND (lease_until IS NULL OR lease_until < ?)
+           ORDER BY next_attempt_at LIMIT ?`,
+        )
+        .all(now, now, n) as { request_id: string }[];
+      const update = this.db.prepare("UPDATE payment_outbox SET lease_until = ?, claimed_by = ?, attempts = attempts + 1 WHERE request_id = ?");
+      for (const d of due) update.run(leaseUntil, worker, d.request_id);
+      const get = this.db.prepare("SELECT * FROM payment_outbox WHERE request_id = ?");
+      return due.map((d) => rowToPayment(get.get(d.request_id) as Record<string, unknown>));
+    });
+  }
+
+  paymentSent(requestId: string, providerRef: string, now: string): Promise<void> {
+    return this.write(async () => {
+      this.db
+        .prepare("UPDATE payment_outbox SET status = 'sent', provider_ref = ?, sent_at = ?, lease_until = NULL, last_error = NULL WHERE request_id = ? AND status <> 'sent'")
+        .run(providerRef, now, requestId);
+    });
+  }
+
+  paymentFailed(requestId: string, error: string, nextAttemptAt: string | null): Promise<void> {
+    return this.write(async () => {
+      this.db
+        .prepare(
+          `UPDATE payment_outbox SET status = CASE WHEN ? IS NULL THEN 'dead' ELSE status END, next_attempt_at = coalesce(?, next_attempt_at),
+           lease_until = NULL, last_error = ? WHERE request_id = ? AND status = 'pending'`,
+        )
+        .run(nextAttemptAt, nextAttemptAt, error.slice(0, 500), requestId);
+    });
+  }
+
+  requeuePayment(requestId: string, now: string): Promise<boolean> {
+    return this.write(async () => {
+      const r = this.db
+        .prepare("UPDATE payment_outbox SET status = 'pending', next_attempt_at = ?, lease_until = NULL WHERE request_id = ? AND status = 'dead'")
+        .run(now, requestId);
+      return Number(r.changes) === 1;
+    });
+  }
+
+  payments(): Promise<Payment[]> {
+    return this.serial(() => (this.db.prepare("SELECT * FROM payment_outbox ORDER BY created_at, request_id").all() as Record<string, unknown>[]).map(rowToPayment));
+  }
 }
 
 function retryLocked(fn: () => void, waitMs = 10_000) {
@@ -289,6 +359,12 @@ function sqliteTx(db: DatabaseSync): Tx {
     async recordRefund(r) {
       db.prepare("INSERT INTO refunds_issued VALUES (?, ?, ?, ?, ?, ?, ?)").run(
         r.requestId, r.orderId, r.amount, r.reason, r.issuedBy, r.approvedBy, r.issuedAt,
+      );
+    },
+
+    async enqueuePayment(p) {
+      db.prepare("INSERT INTO payment_outbox (request_id, order_id, amount, status, next_attempt_at, created_at) VALUES (?, ?, ?, 'pending', ?, ?)").run(
+        p.requestId, p.orderId, p.amount, p.createdAt, p.createdAt,
       );
     },
   };

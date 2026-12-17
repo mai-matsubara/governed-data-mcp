@@ -80,5 +80,5 @@ because the data login is read-only by design ([ADR 0008](0008-database-enforced
 
 - Postgres itself failing over (replication, a standby); a lost primary loses the transactions not yet replicated.
 - Machines with skewed clocks: "today" is each server's UTC date.
-- An external payment system; see the outbox (next ADR).
+- An external payment system; see [ADR 0012](0012-payment-outbox.md).
 - `gdm-eval` still runs on SQLite; the shared store is tested by the unit, concurrency and three-server tests.

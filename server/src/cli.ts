@@ -10,13 +10,19 @@
  *   gdm agent-client <agent> [--redirect-uri URI]   register an OAuth client for an agent (prints its secret once)
  *   gdm pg-setup                           load the data into Postgres and create the per-scope roles
  *   gdm pg-state-setup                     create the login for state shared by several servers
+ *   gdm payments-worker --provider URL     send queued refunds to the payment provider (--once, --until-idle)
+ *   gdm payments [dead | requeue <id>]     the payment outbox
+ *   gdm reconcile --provider URL           compare the ledger and outbox with the provider's records
+ *   gdm fake-payments [--port 9710]        a fake payment provider that can fail on purpose (testing)
  *   gdm audit verify                       recompute the hash chain
  *   gdm audit tail [-n 20]                 last audit entries
  */
 import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createOAuthMetadata } from "@modelcontextprotocol/sdk/server/auth/router.js";
-import { openRuntime, paths } from "./config.js";
+import { openRuntime, openStore, paths } from "./config.js";
+import { startFakeProvider } from "./fakepay.js";
+import { fetchProviderRefunds, mismatchCount, reconcile, runWorker, workOnce } from "./payments.js";
 import { createResourceApp } from "./http.js";
 import { addAgentClient, createAuthApp, LocalAuthProvider, loadAgentClients, loadOrCreateKey } from "./oauth.js";
 import { loadPolicy } from "./policy.js";
@@ -48,6 +54,14 @@ async function main(argv: string[]): Promise<number> {
       return pgSetup();
     case "pg-state-setup":
       return pgStateSetup();
+    case "payments-worker":
+      return paymentsWorker(rest);
+    case "payments":
+      return paymentsCmd(rest);
+    case "reconcile":
+      return reconcileCmd(rest);
+    case "fake-payments":
+      return fakePayments(rest);
     default:
       process.stderr.write(usage());
       return cmd ? 2 : 0;
@@ -191,17 +205,103 @@ async function pgSetup(): Promise<number> {
   return 0;
 }
 
+function opt(rest: string[], name: string): string | undefined {
+  const i = rest.indexOf(name);
+  return i >= 0 ? rest[i + 1] : undefined;
+}
+
+function num(rest: string[], name: string): number | undefined {
+  const v = opt(rest, name);
+  return v === undefined ? undefined : Number(v);
+}
+
+async function paymentsWorker(rest: string[]): Promise<number> {
+  const providerUrl = opt(rest, "--provider") ?? process.env.GDM_PAYMENTS_URL;
+  if (!providerUrl) {
+    process.stderr.write("usage: gdm payments-worker --provider URL [--once | --until-idle] [--batch N] [--timeout-ms N] [--lease-ms N] [--max-attempts N]\n");
+    return 2;
+  }
+  const store = openStore();
+  const o = {
+    store,
+    providerUrl,
+    batch: num(rest, "--batch"),
+    timeoutMs: num(rest, "--timeout-ms"),
+    leaseMs: num(rest, "--lease-ms"),
+    maxAttempts: num(rest, "--max-attempts"),
+    baseDelayMs: num(rest, "--base-delay-ms"),
+    // Faults for tests only.
+    duplicate: num(rest, "--duplicate"),
+    crashAfterSend: num(rest, "--crash-after-send"),
+    log: (l: string) => process.stderr.write(`payments-worker: ${l}\n`),
+  };
+  const pass = rest.includes("--once") ? await workOnce(o) : await runWorker({ ...o, untilIdle: rest.includes("--until-idle") });
+  console.log(JSON.stringify(pass));
+  await store.close();
+  return 0;
+}
+
+async function paymentsCmd(rest: string[]): Promise<number> {
+  const store = openStore();
+  try {
+    if (rest[0] === "requeue" && rest[1]) {
+      const ok = await store.requeuePayment(rest[1], new Date().toISOString());
+      console.log(ok ? `requeued ${rest[1]}` : `${rest[1]} is not dead`);
+      return ok ? 0 : 1;
+    }
+    const all = await store.payments();
+    for (const p of rest[0] === "dead" ? all.filter((x) => x.status === "dead") : all) {
+      console.log(`${p.requestId}  ${p.status.padEnd(7)}  order ${p.orderId}  ${p.amount}  attempts ${p.attempts}${p.lastError ? `  last error: ${p.lastError}` : ""}`);
+    }
+    return 0;
+  } finally {
+    await store.close();
+  }
+}
+
+async function reconcileCmd(rest: string[]): Promise<number> {
+  const providerUrl = opt(rest, "--provider") ?? process.env.GDM_PAYMENTS_URL;
+  if (!providerUrl) {
+    process.stderr.write("usage: gdm reconcile --provider URL\n");
+    return 2;
+  }
+  const store = openStore();
+  try {
+    const r = await reconcile(store, await fetchProviderRefunds(providerUrl));
+    console.log(JSON.stringify(r, null, 2));
+    return mismatchCount(r) === 0 ? 0 : 1;
+  } finally {
+    await store.close();
+  }
+}
+
+async function fakePayments(rest: string[]): Promise<number> {
+  const p = await startFakeProvider(
+    {
+      failBefore: num(rest, "--fail-before"),
+      failAfter: num(rest, "--fail-after"),
+      slow: num(rest, "--slow"),
+      slowMs: num(rest, "--slow-ms"),
+      seed: num(rest, "--seed"),
+      ignoreKey: rest.includes("--ignore-idempotency-key"),
+    },
+    num(rest, "--port") ?? 9710,
+  );
+  process.stderr.write(`fake payment provider on ${p.url} (testing only)\n`);
+  return new Promise(() => {});
+}
+
 function stateWhere(): string {
   return process.env.GDM_STATE_STORE === "postgres" ? `Postgres schema ${process.env.GDM_STATE_SCHEMA ?? "gdm_state"}` : paths.state;
 }
 
 function usage(): string {
-  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | agent-client <agent> | pg-setup | pg-state-setup | audit verify | audit tail [-n N]\n`;
+  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | agent-client <agent> | pg-setup | pg-state-setup | payments-worker --provider URL | payments | reconcile --provider URL | fake-payments | audit verify | audit tail [-n N]\n`;
 }
 
 main(process.argv.slice(2)).then(
   (code) => {
-    if (!["serve", "serve-http"].includes(process.argv[2] ?? "")) process.exit(code);
+    if (!["serve", "serve-http", "fake-payments"].includes(process.argv[2] ?? "")) process.exit(code);
   },
   (err) => {
     process.stderr.write(`${(err as Error).message}\n`);

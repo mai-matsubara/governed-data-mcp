@@ -166,7 +166,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (351 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (360 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -285,8 +285,7 @@ The check and the write now happen in one transaction; quotas reserve a call bef
 are charged when it settles, with its audit entry. Retries of `request_action` with the same
 `idempotency_key` return the first request. A request, approval or refund now commits together with its audit
 entry: before, with the audit write failing, the caller got an error but the refund was recorded with no entry.
-Not covered: a real payment API (it cannot join the transaction; that needs an outbox). Details in
-[ADR 0010](docs/adr/0010-concurrency-and-idempotency.md).
+Details in [ADR 0010](docs/adr/0010-concurrency-and-idempotency.md).
 
 ### Several servers
 
@@ -312,6 +311,27 @@ locking its head row last in every transaction; that serializes audited writes (
 Not covered: Postgres failover and clock skew between machines. Details in
 [ADR 0011](docs/adr/0011-shared-state-postgres.md).
 
+### Sending the money
+
+A payment provider is a network call and cannot join the transaction. So executing a refund writes the ledger row,
+an outbox row and the audit entry together, and `gdm payments-worker` sends the outbox later with the request id as
+the provider's idempotency key. Anything but a clear success, a timeout included, is retried with the same key: the
+refund is sent at least once, and the key makes the provider record it once. After 8 failures a payment goes
+`dead` (`gdm payments dead`, `gdm payments requeue <id>`). `gdm reconcile` compares the ledger with the provider's
+records.
+
+Against a fake provider that fails before or after recording, answers after the timeout, receives duplicates, and
+with workers exiting between the provider's answer and marking it sent
+([`server/test/payments.test.ts`](server/test/payments.test.ts)), 40 refunds and three workers:
+
+| | At the provider | Mismatches |
+|---|---|---|
+| SQLite or shared Postgres | 40 | 0 |
+| control: the provider ignores the key | 67 | 18 duplicated |
+
+Not covered: a real provider, whose keys expire after some time. Details in
+[ADR 0012](docs/adr/0012-payment-outbox.md).
+
 How this maps to a managed cloud (service accounts without keys, IAM database authentication, BigQuery authorized
 views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing here is deployed.
 
@@ -326,7 +346,8 @@ views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing
 | tokens for other services, forged or expired tokens | a prompt injection that makes the assistant *say* something misleading with data it may see |
 | reading the server's environment, settings or files from SQL | a stolen agent token, within that agent's limits until it expires (no DPoP / mTLS binding) |
 | an agent doing more than both its registration and the person allow | agents delegating to agents |
-| limits, refunds and approvals under calls sent together, from one server or several sharing Postgres ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md), [ADR 0011](docs/adr/0011-shared-state-postgres.md)) | a payment system's own double execution; Postgres failover |
+| limits, refunds and approvals under calls sent together, from one server or several sharing Postgres ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md), [ADR 0011](docs/adr/0011-shared-state-postgres.md)) | Postgres failover |
+| each executed refund paid once, under provider failures, timeouts, duplicates and workers dying ([ADR 0012](docs/adr/0012-payment-outbox.md)) | a real provider's key expiry |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
@@ -336,7 +357,8 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 [agent identity](docs/adr/0007-agent-identity.md) · [the database as layer 2](docs/adr/0008-database-enforced-layer-2.md) ·
 [cloud mapping](docs/adr/0009-cloud-mapping.md) ·
 [concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md) ·
-[state shared by several servers](docs/adr/0011-shared-state-postgres.md)
+[state shared by several servers](docs/adr/0011-shared-state-postgres.md) ·
+[payment outbox](docs/adr/0012-payment-outbox.md)
 
 ## Development
 
@@ -350,6 +372,9 @@ uv run gdm-eval --cases evals/cases/agents.jsonl  # agent cases
 uv run gdm-eval --cases <file> --split holdout    # another case file
 GDM_BACKEND=postgres uv run gdm-eval               # after gdm pg-setup
 GDM_STATE_STORE=postgres node server/dist/src/cli.js serve-http   # state in Postgres, after gdm pg-state-setup
+node server/dist/src/cli.js fake-payments &                       # fake provider on :9710 (testing only)
+node server/dist/src/cli.js payments-worker --provider http://127.0.0.1:9710 --until-idle
+node server/dist/src/cli.js reconcile --provider http://127.0.0.1:9710
 uv run gdm-demo                                   # regenerate docs/demo.svg
 uv run --extra agent gdm-compare --reps 3 --budget 1  # Phase 4 comparison: needs ANTHROPIC_API_KEY in .env, costs money
 ```
@@ -364,11 +389,13 @@ server/src/decide.ts        column uses + policy -> decision and reason codes
 server/src/engine.ts        group-size check, per-person databases, execution
 server/src/service.ts       tools, approvals, quotas, audit
 server/src/store.ts         state interface; state.ts (SQLite), pgstate.ts (Postgres, shared by servers)
+server/src/payments.ts      payment worker and reconciliation; fakepay.ts, a fake provider for tests
 server/src/mcp.ts           MCP tool definitions
 server/src/oauth.ts         local authorization server, agent clients, token exchange
 server/src/pg.ts            Postgres as layer 2: setup from the policy, per-scope execution
 server/src/http.ts          HTTP transport and token verification
-server/src/cli.ts           gdm: serve, serve-http, approvals, audit, agent-client, pg-setup, pg-state-setup
+server/src/cli.ts           gdm: serve, serve-http, approvals, audit, agent-client, pg-setup, pg-state-setup,
+                            payments-worker, payments, reconcile, fake-payments
 evals/                     case format, dev cases, model-comparison requests (JSONL)
 reports/                    latest dev results and the regression baseline
 docs/adr/                   design decisions

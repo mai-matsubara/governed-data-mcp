@@ -329,8 +329,17 @@ export class Service {
             approvedBy: r.approvedBy ?? "",
             issuedAt: ts,
           });
+          // The money moves later: a worker sends this to the payment provider (ADR 0012).
+          await t.enqueuePayment({ requestId: r.id, orderId: Number(args.order_id), amount: Number(args.amount), createdAt: ts });
         }
-        return { decision: "executed", reasons: [], requestId: r.id, action: r.action, args };
+        return {
+          decision: "executed",
+          reasons: [],
+          requestId: r.id,
+          action: r.action,
+          args,
+          ...(r.action === "issue_refund" ? { payment: "queued", message: "Refund recorded; the payment is sent to the provider shortly." } : {}),
+        };
       };
       return { decision: "error", reasons: [] }; // replaced by the effect's result
     }, () => requestId);

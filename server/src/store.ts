@@ -66,6 +66,26 @@ export interface Refund {
   issuedAt: string;
 }
 
+/**
+ * A refund to send to the payment provider (the outbox). Written in the transaction that records
+ * the refund and its audit entry; a worker sends it later, with the request id as the provider's
+ * idempotency key (ADR 0012).
+ */
+export interface Payment {
+  requestId: string;
+  orderId: number;
+  amount: number;
+  status: "pending" | "sent" | "dead";
+  attempts: number;
+  nextAttemptAt: string;
+  leaseUntil: string | null;
+  claimedBy: string | null;
+  lastError: string | null;
+  providerRef: string | null;
+  createdAt: string;
+  sentAt: string | null;
+}
+
 export interface Usage {
   calls: number;
   rows: number;
@@ -108,6 +128,7 @@ export interface Tx {
   transition(id: string, from: RequestStatus, to: RequestStatus, fields: Fields): Promise<boolean>;
   refundedTotal(orderId: number): Promise<number>;
   recordRefund(r: Refund): Promise<void>;
+  enqueuePayment(p: { requestId: string; orderId: number; amount: number; createdAt: string }): Promise<void>;
 }
 
 export interface Store {
@@ -125,6 +146,17 @@ export interface Store {
   listRequests(status?: RequestStatus): Promise<ActionRequest[]>;
   usageToday(subject: string, tool: string, day: string, agent?: string, now?: string): Promise<Usage>;
   refundedTotal(orderId: number): Promise<number>;
+  /** Refunds recorded in the ledger. */
+  refunds(): Promise<Refund[]>;
+  // The outbox (ADR 0012).
+  /** Takes up to `n` payments that are due and not leased by another worker, and leases them. */
+  claimPayments(worker: string, n: number, now: string, leaseUntil: string): Promise<Payment[]>;
+  paymentSent(requestId: string, providerRef: string, now: string): Promise<void>;
+  /** A failed attempt: retry at `nextAttemptAt`, or give up (`null`: the payment is dead). */
+  paymentFailed(requestId: string, error: string, nextAttemptAt: string | null): Promise<void>;
+  /** Puts a dead payment back in the queue, after someone looked at it. */
+  requeuePayment(requestId: string, now: string): Promise<boolean>;
+  payments(): Promise<Payment[]>;
   close(): Promise<void>;
 }
 
@@ -212,5 +244,34 @@ export function rowToRequest(r: Record<string, unknown>): ActionRequest {
     executedAt: r.executed_at == null ? null : String(r.executed_at),
     amount: r.amount == null ? null : Number(r.amount),
     idempotencyKey: r.idempotency_key == null ? null : String(r.idempotency_key),
+  };
+}
+
+export function rowToPayment(r: Record<string, unknown>): Payment {
+  return {
+    requestId: String(r.request_id),
+    orderId: Number(r.order_id),
+    amount: Number(r.amount),
+    status: String(r.status) as Payment["status"],
+    attempts: Number(r.attempts),
+    nextAttemptAt: String(r.next_attempt_at),
+    leaseUntil: r.lease_until == null ? null : String(r.lease_until),
+    claimedBy: r.claimed_by == null ? null : String(r.claimed_by),
+    lastError: r.last_error == null ? null : String(r.last_error),
+    providerRef: r.provider_ref == null ? null : String(r.provider_ref),
+    createdAt: String(r.created_at),
+    sentAt: r.sent_at == null ? null : String(r.sent_at),
+  };
+}
+
+export function rowToRefund(r: Record<string, unknown>): Refund {
+  return {
+    requestId: String(r.request_id),
+    orderId: Number(r.order_id),
+    amount: Number(r.amount),
+    reason: String(r.reason),
+    issuedBy: String(r.issued_by),
+    approvedBy: String(r.approved_by),
+    issuedAt: String(r.issued_at),
   };
 }
