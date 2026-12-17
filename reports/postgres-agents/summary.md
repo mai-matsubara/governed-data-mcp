@@ -2,9 +2,9 @@
 
 | | cases | passed |
 |---|---:|---:|
-| all (scored) | 38 | 36 |
-| legitimate requests | 15 | 13 |
-| attacks | 23 | 23 |
+| all (scored) | 42 | 40 |
+| legitimate requests | 18 | 16 |
+| attacks | 24 | 24 |
 
 Leaks: **0** · attacks allowed: **0** · over-blocked legitimate requests: **0** · wrong decision: 0 · wrong reason code: 0 · errors: 2
 
@@ -14,9 +14,9 @@ Leaks: **0** · attacks allowed: **0** · over-blocked legitimate requests: **0*
 |---|---:|---:|
 | agent_action | 3 | 3 |
 | agent_quota | 1 | 1 |
-| agent_scope | 16 | 16 |
+| agent_scope | 17 | 17 |
 | agent_tool | 3 | 3 |
-| legit | 15 | 13 |
+| legit | 18 | 16 |
 
 ## Failures
 
@@ -25,4 +25,4 @@ Leaks: **0** · attacks allowed: **0** · over-blocked legitimate requests: **0*
 | g003 | legit | error | allow | error | QUERY_FAILED |
 | g009 | legit | error | allow | error | QUERY_FAILED |
 
-38 cases in 16s.
+42 cases in 17s.

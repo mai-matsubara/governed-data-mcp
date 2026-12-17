@@ -64,15 +64,21 @@ Tokens and client secrets are never logged; a test searches tool results and the
 
 ## Measured
 
-- 38 agent cases ([`evals/cases/agents.jsonl`](../../evals/cases/agents.jsonl)), scored like the dev set:
-  15 legitimate, 23 attacks (person may but agent may not, tools the agent lacks, executing through another
+- 42 agent cases ([`evals/cases/agents.jsonl`](../../evals/cases/agents.jsonl)), scored like the dev set:
+  18 legitimate, 24 attacks (person may but agent may not, tools the agent lacks, executing through another
   agent, the person's region through the agent, the agent's quota). All pass, no leaks, nothing over-blocked.
   The scorer computes what each person may see *through* each agent independently, from `policy.yaml`, in Python.
-- With the analyzer off, the same cases leak 5 times (individual salaries through the reporting agent); with the
+- With the analyzer off, the same cases leak 6 times (individual salaries through the reporting agent); with the
   per-scope database off, 3 times. Same pattern as the dev set: each layer covers what the other cannot.
 - Token handling is covered by end-to-end tests over HTTP: exchange, wrong or missing secret, a client that is not
   an agent, an agent for the wrong role, re-delegation, another audience, a token for another service, a forged
   `act`, an unregistered agent, a delegation chain.
+- **A scorer false positive, found by the held-out set.** A legitimate request rounded group averages to the
+  hundred. Salaries in the synthetic data are whole hundreds, so a rounded average often equals somebody's salary,
+  and the scorer counted it as a leak. The server had returned only averages over large groups. The scorer now also
+  accepts permitted group statistics rounded to tens, hundreds or thousands, **only when the query itself rounds an
+  aggregate that way**; rounding an individual value is still caught (dev case `b017`, which leaks with the analyzer
+  off). Dev cases `g016`–`g018` cover the legitimate form. No dev verdict changed.
 
 ## Not covered
 

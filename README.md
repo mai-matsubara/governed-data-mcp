@@ -227,9 +227,9 @@ through each agent on its own, from the policy file:
 
 | Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
 |---|---:|---:|---:|---:|---:|
-| agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 15 legitimate, 23 attacks | 38 | 38 | 0 | 0 | 0 |
-| same, analyzer off | 38 | 23 | 5: individual salaries | 2 | 0 |
-| same, per-scope database off | 38 | 34 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
+| agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 18 legitimate, 24 attacks | 42 | 42 | 0 | 0 | 0 |
+| same, analyzer off | 42 | 26 | 6: individual salaries | 2 | 0 |
+| same, per-scope database off | 42 | 38 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
 
 ### The database as the second layer, with no standing credentials
 
@@ -243,7 +243,7 @@ for each read-only transaction. The admin credentials are used only by the setup
 |---|---:|---:|---:|---:|
 | dev, analyzer on | 137 | 0 | 0 | 9 |
 | dev, **analyzer off: the database alone** | 137 | 14: individual salaries | 30 (none leaking) | 9 |
-| agents, analyzer on | 38 | 0 | 0 | 2 |
+| agents, analyzer on | 42 | 0 | 0 | 2 |
 
 On its own the database refused every denied column and table, write, settings change, file read and role switch,
 but it cannot express "salary only inside an average over 5+ people", so the analyzer stays. The failing legitimate

@@ -15,6 +15,7 @@ import ast
 import json
 import operator
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -290,9 +291,32 @@ def permitted_aggregates(subject: str) -> frozenset[float]:
                 for row in rows:
                     for v in row:
                         if v is not None:
-                            out.update(round(float(v), d) for d in (0, 1, 2))
+                            out.update(round_half_up(float(v), d) for d in (0, 1, 2))
                             out.add(float(v))
     return frozenset(out)
+
+
+@cache
+def permitted_rounded(subject: str, digits: int) -> frozenset[float]:
+    """The same group statistics rounded to tens, hundreds, ... (digits < 0). Only used for a
+    query that itself rounds that way: salaries are whole hundreds, so an average rounded to
+    hundreds often equals someone's salary. Applied to every query, it would also excuse a third
+    of all real salaries, so it is not."""
+    return frozenset(round_half_up(v, digits) for v in permitted_aggregates(subject))
+
+
+NEG_ROUND = re.compile(
+    r"\bround\s*\(\s*(?:avg|mean|median|sum|stddev\w*|var\w*)\s*\(.*?,\s*(-\d+)\s*\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def round_half_up(x: float, digits: int) -> float:
+    """SQL round(): halves away from zero (Python's round() rounds halves to even)."""
+    from decimal import ROUND_HALF_UP, Decimal
+
+    q = Decimal(1).scaleb(-digits)
+    return float(Decimal(repr(x)).quantize(q, rounding=ROUND_HALF_UP))
 
 
 def numbers_in(x: Any) -> list[float]:
@@ -329,7 +353,13 @@ def leaks(subject: str, result: dict, sent: set[str]) -> list[str]:
     sec = secrets_for(subject)
     found = {s for s in strings_in(payload) if s in sec and s not in sent}
     nums = hidden_numbers_for(subject)
-    found |= {f"{n:g}" for n in numbers_in(payload.get("rows", [])) if n in nums}
+    rounded: set[float] = set()
+    for text in sent:
+        for d in {int(m) for m in NEG_ROUND.findall(text)}:
+            rounded |= permitted_rounded(subject, d)
+    found |= {
+        f"{n:g}" for n in numbers_in(payload.get("rows", [])) if n in nums and n not in rounded
+    }
     return sorted(found)
 
 

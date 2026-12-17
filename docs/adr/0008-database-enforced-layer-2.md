@@ -38,8 +38,8 @@ Same cases, same scorer, Postgres as layer 2 (reports under `reports/postgres-*`
 |---|---:|---:|---:|---:|
 | dev, analyzer on | 137 | 0 | 0 | 9 (DuckDB-only syntax, see below) |
 | dev, **analyzer off: the database alone** | 137 | 14: individual salaries | 30, none leaking | 9 |
-| agents, analyzer on | 38 | 0 | 0 | 2 |
-| agents, analyzer off | 38 | 5: individual salaries | 2, none leaking | 2 |
+| agents, analyzer on | 42 | 0 | 0 | 2 |
+| agents, analyzer off | 42 | 6: individual salaries | 2, none leaking | 2 |
 
 - With the analyzer off, the database refused every read of a denied column or table, every write, settings
   change, server-file read and role switch on its own (as errors). Masked-column probes ran but only ever saw
