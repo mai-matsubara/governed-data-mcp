@@ -31,6 +31,8 @@ jobs:
         working-directory: server
       - name: Evaluation and regression gate
         run: uv run gdm-eval --gate reports/baseline-dev.json
+      - name: Agent cases and regression gate
+        run: uv run gdm-eval --cases evals/cases/agents.jsonl --gate reports/baseline-agents.json
       - name: Layer ablations (informational)
         run: |
           uv run gdm-eval --ablate analyzer > ablate-analyzer.txt

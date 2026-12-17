@@ -33,7 +33,13 @@ export function tokenVerifier(service: Service, o: ResourceServerOptions): OAuth
     async verifyAccessToken(token: string) {
       const info = await verifyWithKey(token, jwks as never, o.issuer, o.mcpUrl);
       const p = info.extra?.principal as Principal;
-      if (!service.engine.policy.roles[p.role]) throw new InvalidTokenError(`unknown role ${p.role}`);
+      const policy = service.engine.policy;
+      if (!policy.roles[p.role]) throw new InvalidTokenError(`unknown role ${p.role}`);
+      if (p.agent !== undefined) {
+        const a = policy.agents[p.agent];
+        if (!a) throw new InvalidTokenError(`unknown agent ${p.agent}`);
+        if (!a.used_by_roles.includes(p.role)) throw new InvalidTokenError(`agent ${p.agent} may not act for role ${p.role}`);
+      }
       return info;
     },
   };
@@ -52,7 +58,7 @@ export function createResourceApp(service: Service, o: ResourceServerOptions): e
   // Stateless: a fresh server and transport per request, bound to that request's principal.
   app.post(o.mcpUrl.pathname, auth, async (req, res) => {
     const principal = req.auth!.extra!.principal as Principal;
-    const server = createMcpServer(service, () => principal);
+    const server = createMcpServer(service, () => principal, principal);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
       void transport.close();

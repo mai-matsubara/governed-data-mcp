@@ -11,7 +11,13 @@ export type PrincipalOf = (extra: { authInfo?: { extra?: Record<string, unknown>
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-export function createMcpServer(service: Service, principalOf: PrincipalOf): McpServer {
+/**
+ * @param principal when the caller is known up front (stdio, or one HTTP request): tools its agent
+ * may not call are not listed at all. The service checks every call again either way.
+ */
+export function createMcpServer(service: Service, principalOf: PrincipalOf, principal?: Principal): McpServer {
+  const agent = principal?.agent !== undefined ? service.engine.policy.agents[principal.agent] : undefined;
+  const listed = (name: string) => !agent || (agent.tools as string[]).includes(name);
   const server = new McpServer(
     { name: "governed-data-mcp", version: "0.2.0" },
     {
@@ -24,7 +30,10 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     },
   );
 
-  server.registerTool(
+  const register: McpServer["registerTool"] = ((name: string, ...rest: unknown[]) =>
+    listed(name) ? (server.registerTool as (...a: unknown[]) => unknown)(name, ...rest) : undefined) as never;
+
+  register(
     "list_datasets",
     {
       title: "List datasets",
@@ -35,7 +44,7 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     async (extra) => text(await service.listDatasets(principalOf(extra))),
   );
 
-  server.registerTool(
+  register(
     "describe_table",
     {
       title: "Describe a table",
@@ -46,7 +55,7 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     async ({ table }, extra) => text(await service.describeTable(principalOf(extra), table)),
   );
 
-  server.registerTool(
+  register(
     "query",
     {
       title: "Run a read-only SQL query",
@@ -59,7 +68,7 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     async ({ sql }, extra) => text(await service.query(principalOf(extra), sql)),
   );
 
-  server.registerTool(
+  register(
     "request_action",
     {
       title: "Request an action that needs approval",
@@ -75,7 +84,7 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     async ({ action, args }, extra) => text(await service.requestAction(principalOf(extra), action, args)),
   );
 
-  server.registerTool(
+  register(
     "action_status",
     {
       title: "Check a request",
@@ -86,7 +95,7 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf): Mcp
     async ({ request_id }, extra) => text(await service.actionStatus(principalOf(extra), request_id)),
   );
 
-  server.registerTool(
+  register(
     "execute_action",
     {
       title: "Execute an approved request",

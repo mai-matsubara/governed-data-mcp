@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import type { Engine, QueryResult, TableDescription } from "./engine.js";
 import type { Reason } from "./decide.js";
-import type { ActionPolicy, Principal } from "./policy.js";
+import { TOOL_NAMES, type ActionPolicy, type Principal, type ToolName } from "./policy.js";
 import { canonical, sha256, type ActionRequest, type State } from "./state.js";
 
 const tracer = trace.getTracer("governed-data-mcp");
@@ -29,7 +29,12 @@ export type ServiceReasonCode =
   | "ALREADY_EXECUTED"
   | "NOT_AN_APPROVER"
   | "SELF_APPROVAL"
-  | "NOT_PENDING";
+  | "NOT_PENDING"
+  | "AGENT_REQUIRED"
+  | "UNKNOWN_AGENT"
+  | "AGENT_NOT_FOR_ROLE"
+  | "AGENT_TOOL_NOT_ALLOWED"
+  | "AGENT_MISMATCH";
 
 export interface ServiceReason {
   code: ServiceReasonCode;
@@ -37,6 +42,8 @@ export interface ServiceReason {
   table?: string;
   column?: string;
   clause?: string;
+  /** "agent" when the person alone would have been allowed. */
+  deniedBy?: "agent";
 }
 
 export interface ServiceResult {
@@ -73,7 +80,7 @@ export class Service {
       return {
         decision: "allow",
         reasons: [],
-        principal: { subject: p.subject, role: p.role },
+        principal: { subject: p.subject, role: p.role, ...(p.agent !== undefined ? { agent: p.agent } : {}) },
         roleDescription: role?.description ?? null,
         tables,
         actions: role?.actions ?? [],
@@ -85,7 +92,15 @@ export class Service {
     return this.audited(p, "mcp", "describe_table", { table }, async () => {
       const t: TableDescription | undefined = this.engine.describe(p).find((x) => x.table === table.toLowerCase());
       if (!t) {
-        return { decision: "deny", reasons: [{ code: "TABLE_NOT_ALLOWED", message: `table ${table} is not available to this role` }] };
+        const byAgent = p.agent !== undefined && !!this.engine.personRole(p)?.tables[table.toLowerCase()];
+        return {
+          decision: "deny",
+          reasons: [
+            byAgent
+              ? { code: "TABLE_NOT_ALLOWED", message: `table ${table} is not available through agent ${p.agent}`, deniedBy: "agent" }
+              : { code: "TABLE_NOT_ALLOWED", message: `table ${table} is not available to this role` },
+          ],
+        };
       }
       return {
         decision: "allow",
@@ -100,7 +115,7 @@ export class Service {
   }
 
   query(p: Principal, sql: string): Promise<ServiceResult> {
-    return this.audited(p, "mcp", "query", { sql }, async (span) => {
+    return this.audited(p, "mcp", "query", { sql: redactSql(sql) }, async (span) => {
       const role = this.engine.role(p);
       const d = this.engine.policy.defaults;
       const callLimit = role?.quotas.queries_per_day ?? d.queries_per_day;
@@ -112,13 +127,28 @@ export class Service {
       if (used.rows >= rowLimit) {
         return quota(`daily row limit reached (${rowLimit} rows)`);
       }
+      // An agent may have its own, smaller budget per person.
+      const aq = p.agent !== undefined ? this.engine.policy.agents[p.agent]?.quotas : undefined;
+      let agentRowsLeft = Infinity;
+      if (aq && p.agent !== undefined) {
+        const au = this.state.usageToday(p.subject, "query", this.day(), p.agent);
+        if (aq.queries_per_day !== undefined && au.calls >= aq.queries_per_day) {
+          return { decision: "deny", reasons: [{ code: "QUOTA_EXCEEDED", message: `daily query limit of agent ${p.agent} reached (${aq.queries_per_day} queries)`, deniedBy: "agent" }] };
+        }
+        if (aq.rows_per_day !== undefined) {
+          agentRowsLeft = aq.rows_per_day - au.rows;
+          if (agentRowsLeft <= 0) {
+            return { decision: "deny", reasons: [{ code: "QUOTA_EXCEEDED", message: `daily row limit of agent ${p.agent} reached (${aq.rows_per_day} rows)`, deniedBy: "agent" }] };
+          }
+        }
+      }
       const r: QueryResult = await this.engine.query(p, sql);
       span.setAttribute("gdm.query.tables", (r.analysis?.tables ?? []).join(","));
       const out: ServiceResult = { decision: r.decision, reasons: r.reasons };
       if (r.decision === "allow") {
         let rows = r.rows ?? [];
         let truncated = r.truncated ?? false;
-        const remaining = rowLimit - used.rows;
+        const remaining = Math.min(rowLimit - used.rows, agentRowsLeft);
         if (rows.length > remaining) {
           rows = rows.slice(0, remaining);
           truncated = true;
@@ -137,6 +167,9 @@ export class Service {
       const a = this.engine.policy.actions[action];
       if (!a) return deny("UNKNOWN_ACTION", `unknown action ${action}`);
       if (!this.engine.role(p)?.actions.includes(action)) {
+        if (p.agent !== undefined && this.engine.personRole(p)?.actions.includes(action)) {
+          return { decision: "deny", reasons: [{ code: "ACTION_NOT_ALLOWED", message: `agent ${p.agent} may not request ${action}`, deniedBy: "agent" }] };
+        }
         return deny("ACTION_NOT_ALLOWED", `role ${p.role} may not request ${action}`);
       }
       const bad = validateArgs(a, args);
@@ -166,6 +199,7 @@ export class Service {
         argsHash: argsHash(action, args),
         requester: p.subject,
         requesterRole: p.role,
+        requesterAgent: p.agent ?? null,
         createdAt: now.toISOString(),
         expiresAt: new Date(now.getTime() + a.approval.expires_after_hours * 3600_000).toISOString(),
         status: auto ? "approved" : "pending",
@@ -201,6 +235,9 @@ export class Service {
       const r = this.state.getRequest(requestId);
       if (!r) return deny("UNKNOWN_REQUEST", `no request ${requestId}`);
       if (r.requester !== p.subject) return deny("NOT_REQUESTER", "only the person who requested an action can execute it");
+      if ((r.requesterAgent ?? null) !== (p.agent ?? null)) {
+        return deny("AGENT_MISMATCH", `request ${requestId} was made ${r.requesterAgent ? `through agent ${r.requesterAgent}` : "without an agent"}; execute it the same way`);
+      }
       if (r.status === "executed") return deny("ALREADY_EXECUTED", `request ${requestId} was already executed`);
       if (r.status === "rejected") return deny("REJECTED", `request ${requestId} was rejected`);
       if (r.status !== "approved") return deny("NOT_APPROVED", `request ${requestId} is ${r.status}`);
@@ -255,6 +292,28 @@ export class Service {
 
   // ---- helpers ------------------------------------------------------------
 
+  /**
+   * Who may call at all: the agent must be registered, usable by the person's role, and allowed
+   * this tool. Calls with no agent identity follow policy.unregistered_clients.
+   */
+  private agentGate(p: Principal, tool: string): ServiceResult | null {
+    const policy = this.engine.policy;
+    if (p.agent === undefined) {
+      return policy.unregistered_clients === "deny"
+        ? deny("AGENT_REQUIRED", "this server only accepts calls from registered agents")
+        : null;
+    }
+    const agent = policy.agents[p.agent];
+    if (!agent) return deny("UNKNOWN_AGENT", `agent ${p.agent} is not registered`);
+    if (!agent.used_by_roles.includes(p.role)) {
+      return deny("AGENT_NOT_FOR_ROLE", `agent ${p.agent} may not act for role ${p.role}`);
+    }
+    if (!(TOOL_NAMES as readonly string[]).includes(tool) || !agent.tools.includes(tool as ToolName)) {
+      return { decision: "deny", reasons: [{ code: "AGENT_TOOL_NOT_ALLOWED", message: `agent ${p.agent} may not call ${tool}`, deniedBy: "agent" }] };
+    }
+    return null;
+  }
+
   private async checkRefund(p: Principal, args: Record<string, unknown>): Promise<ServiceResult | null> {
     const orderId = Number(args.order_id);
     const amount = Number(args.amount);
@@ -287,9 +346,11 @@ export class Service {
   ): Promise<ServiceResult> {
     return tracer.startActiveSpan(`gdm.${tool}`, async (span) => {
       span.setAttributes({ "gdm.subject": p.subject, "gdm.role": p.role, "gdm.tool": tool, "gdm.channel": channel });
+      if (p.agent !== undefined) span.setAttributes({ "gdm.agent": p.agent, "gdm.delegation": `${p.agent} for ${p.subject}` });
+      if (p.clientId) span.setAttribute("gdm.client_id", p.clientId);
       let result: ServiceResult;
       try {
-        result = await fn(span);
+        result = (channel === "mcp" ? this.agentGate(p, tool) : null) ?? (await fn(span));
       } catch (err) {
         result = { decision: "error", reasons: [{ code: "QUERY_FAILED", message: String((err as Error).message ?? err) }] };
         span.recordException(err as Error);
@@ -311,6 +372,8 @@ export class Service {
         rowCount,
         requestId: requestIdOf(result),
         traceId: span.isRecording() ? span.spanContext().traceId : undefined,
+        agent: p.agent,
+        clientId: p.clientId,
       });
       span.setAttribute("gdm.audit_seq", entry.seq);
       span.end();
@@ -321,6 +384,17 @@ export class Service {
 
 function deny(code: ServiceReasonCode, message: string): ServiceResult {
   return { decision: "deny", reasons: [{ code, message }] };
+}
+
+/**
+ * SQL as written to the audit log: string and number literals replaced by ?, so a filter value
+ * (an email, an amount) does not end up in the log. Identifiers and structure stay readable.
+ */
+export function redactSql(sql: string): string {
+  return sql
+    .replace(/\$([A-Za-z_]*)\$[\s\S]*?\$\1\$/g, "?")
+    .replace(/'(?:[^']|'')*'?/g, "?")
+    .replace(/(?<![\w."])\d+(?:\.\d+)?(?:e[-+]?\d+)?(?![\w"])/gi, "?");
 }
 
 function quota(message: string): ServiceResult {

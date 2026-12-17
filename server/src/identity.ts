@@ -31,3 +31,15 @@ export function lookupPrincipal(dir: Directory, subject: string | undefined): Pr
   if (!p) throw new Error(`unknown subject ${subject}; known: ${[...dir.keys()].join(", ")}`);
   return p;
 }
+
+/**
+ * stdio: the agent is fixed at startup (GDM_AGENT), like the person. It must be registered and
+ * usable by the person's role; otherwise the server does not start.
+ */
+export function withAgent(policy: Policy, person: Principal, agent: string | undefined): Principal {
+  if (!agent) return person;
+  const a = policy.agents[agent];
+  if (!a) throw new Error(`unknown agent ${agent}; registered: ${Object.keys(policy.agents).join(", ") || "none"}`);
+  if (!a.used_by_roles.includes(person.role)) throw new Error(`agent ${agent} may not act for role ${person.role}`);
+  return { ...person, agent };
+}

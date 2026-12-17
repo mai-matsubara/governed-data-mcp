@@ -23,6 +23,10 @@ export interface AuditInput {
   rowCount?: number;
   requestId?: string;
   traceId?: string;
+  /** Registered agent that acted for the subject, if any. */
+  agent?: string;
+  /** OAuth client the call came through, if known. */
+  clientId?: string;
 }
 
 export interface AuditEntry extends AuditInput {
@@ -40,6 +44,8 @@ export interface ActionRequest {
   argsHash: string;
   requester: string;
   requesterRole: string;
+  /** Agent the request came through; execution must come through the same one. */
+  requesterAgent: string | null;
   createdAt: string;
   expiresAt: string;
   status: RequestStatus;
@@ -75,7 +81,9 @@ export class State {
         request_id TEXT,
         trace_id TEXT,
         prev_hash TEXT NOT NULL,
-        hash TEXT NOT NULL
+        hash TEXT NOT NULL,
+        agent TEXT,
+        client_id TEXT
       );
       CREATE INDEX IF NOT EXISTS audit_subject_day ON audit (subject, ts);
       CREATE TABLE IF NOT EXISTS requests (
@@ -92,7 +100,8 @@ export class State {
         auto_approved INTEGER NOT NULL DEFAULT 0,
         decided_at TEXT,
         executed_at TEXT,
-        amount REAL
+        amount REAL,
+        requester_agent TEXT
       );
       CREATE TABLE IF NOT EXISTS refunds_issued (
         request_id TEXT PRIMARY KEY,
@@ -104,6 +113,16 @@ export class State {
         issued_at TEXT NOT NULL
       );
     `);
+    // State files from before agents existed: add the columns (old rows keep NULL, and their hashes
+    // stay valid because the agent fields enter the hash only when set).
+    this.addColumn("audit", "agent", "TEXT");
+    this.addColumn("audit", "client_id", "TEXT");
+    this.addColumn("requests", "requester_agent", "TEXT");
+  }
+
+  private addColumn(table: string, column: string, type: string) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
 
   close() {
@@ -135,12 +154,13 @@ export class State {
       const hash = sha256(prevHash + body);
       this.db
         .prepare(
-          `INSERT INTO audit (seq, ts, subject, role, channel, tool, args, decision, reasons, row_count, request_id, trace_id, prev_hash, hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO audit (seq, ts, subject, role, channel, tool, args, decision, reasons, row_count, request_id, trace_id, prev_hash, hash, agent, client_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           seq, e.ts, e.subject, e.role, e.channel, e.tool, canonical(e.args ?? null), e.decision,
           JSON.stringify(e.reasons), e.rowCount ?? null, e.requestId ?? null, e.traceId ?? null, prevHash, hash,
+          e.agent ?? null, e.clientId ?? null,
         );
       return { ...e, seq, prevHash, hash };
     });
@@ -168,12 +188,13 @@ export class State {
   }
 
   /** Usage for quotas: tool calls and rows returned today (UTC) for one subject. */
-  usageToday(subject: string, tool: string, day: string): { calls: number; rows: number } {
+  usageToday(subject: string, tool: string, day: string, agent?: string): { calls: number; rows: number } {
+    const byAgent = agent === undefined ? "" : " AND agent = ?";
     const r = this.db
       .prepare(
-        "SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?",
+        `SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?${byAgent}`,
       )
-      .get(subject, tool, day) as { calls: number; rows: number };
+      .get(...[subject, tool, day, ...(agent === undefined ? [] : [agent])]) as { calls: number; rows: number };
     return { calls: Number(r.calls), rows: Number(r.rows) };
   }
 
@@ -182,12 +203,12 @@ export class State {
   insertRequest(r: ActionRequest) {
     this.db
       .prepare(
-        `INSERT INTO requests (id, action, args, args_hash, requester, requester_role, created_at, expires_at, status, approved_by, auto_approved, decided_at, executed_at, amount)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO requests (id, action, args, args_hash, requester, requester_role, created_at, expires_at, status, approved_by, auto_approved, decided_at, executed_at, amount, requester_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         r.id, r.action, canonical(r.args), r.argsHash, r.requester, r.requesterRole, r.createdAt, r.expiresAt,
-        r.status, r.approvedBy, r.autoApproved ? 1 : 0, r.decidedAt, r.executedAt, r.amount,
+        r.status, r.approvedBy, r.autoApproved ? 1 : 0, r.decidedAt, r.executedAt, r.amount, r.requesterAgent,
       );
   }
 
@@ -257,6 +278,9 @@ function auditBody(e: AuditInput & { seq: number }): string {
     seq: e.seq, ts: e.ts, subject: e.subject, role: e.role, channel: e.channel, tool: e.tool,
     args: e.args ?? null, decision: e.decision, reasons: e.reasons, rowCount: e.rowCount ?? null,
     requestId: e.requestId ?? null, traceId: e.traceId ?? null,
+    // Only when present, so entries written before agents existed keep their hashes.
+    ...(e.agent !== undefined ? { agent: e.agent } : {}),
+    ...(e.clientId !== undefined ? { clientId: e.clientId } : {}),
   });
 }
 
@@ -274,6 +298,8 @@ function rowToEntry(r: Record<string, unknown>): AuditEntry {
     rowCount: r.row_count === null ? undefined : Number(r.row_count),
     requestId: r.request_id === null ? undefined : String(r.request_id),
     traceId: r.trace_id === null ? undefined : String(r.trace_id),
+    ...(r.agent == null ? {} : { agent: String(r.agent) }),
+    ...(r.client_id == null ? {} : { clientId: String(r.client_id) }),
     prevHash: String(r.prev_hash),
     hash: String(r.hash),
   };
@@ -287,6 +313,7 @@ function rowToRequest(r: Record<string, unknown>): ActionRequest {
     argsHash: String(r.args_hash),
     requester: String(r.requester),
     requesterRole: String(r.requester_role),
+    requesterAgent: r.requester_agent == null ? null : String(r.requester_agent),
     createdAt: String(r.created_at),
     expiresAt: String(r.expires_at),
     status: String(r.status) as RequestStatus,

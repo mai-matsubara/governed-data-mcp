@@ -22,6 +22,8 @@ export interface Reason {
   table?: string;
   column?: string;
   clause?: Clause;
+  /** "agent" when the person alone would have been allowed: the agent's limits refused it. */
+  deniedBy?: "agent";
 }
 
 /** Aggregates that may wrap an aggregate_only column (others such as min/max expose one person). */

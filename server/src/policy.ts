@@ -56,6 +56,36 @@ const ActionSchema = z
   })
   .strict();
 
+/** MCP tools; an agent lists the ones it may call. */
+export const TOOL_NAMES = [
+  "list_datasets",
+  "describe_table",
+  "query",
+  "request_action",
+  "action_status",
+  "execute_action",
+] as const;
+export type ToolName = (typeof TOOL_NAMES)[number];
+
+const AgentTablePolicySchema = z.object({ columns: z.record(z.string(), z.enum(COLUMN_MODES)) }).strict();
+
+/**
+ * A registered agent: an upper bound on what any person can do *through* it. What the agent can
+ * do on a person's behalf is the intersection of this and the person's role.
+ */
+const AgentPolicySchema = z
+  .object({
+    description: z.string().optional(),
+    /** Roles whose people may use this agent. */
+    used_by_roles: z.array(z.string()).min(1),
+    tools: z.array(z.enum(TOOL_NAMES)).default([]),
+    actions: z.array(z.string()).default([]),
+    tables: z.record(z.string(), AgentTablePolicySchema).default({}),
+    /** Per person and agent, on top of the role's quotas. */
+    quotas: QuotaSchema.default({}),
+  })
+  .strict();
+
 export const PolicySchema = z
   .object({
     version: z.literal(1),
@@ -70,6 +100,12 @@ export const PolicySchema = z
     entities: z.record(z.string(), z.string()).default({}),
     roles: z.record(z.string(), RolePolicySchema),
     actions: z.record(z.string(), ActionSchema).default({}),
+    agents: z.record(z.string(), AgentPolicySchema).default({}),
+    /**
+     * Calls that carry no registered agent identity (a person's own client, or an OAuth client that
+     * registered itself): "as_person" keeps the person's own permissions, "deny" refuses them.
+     */
+    unregistered_clients: z.enum(["as_person", "deny"]).default("as_person"),
   })
   .strict();
 
@@ -79,12 +115,20 @@ export type TablePolicy = z.infer<typeof TablePolicySchema>;
 export type RowFilter = z.infer<typeof RowFilterSchema>;
 export type ActionPolicy = z.infer<typeof ActionSchema>;
 export type ParamType = z.infer<typeof ParamTypeSchema>;
+export type AgentPolicy = z.infer<typeof AgentPolicySchema>;
 
 /** Who is calling. Comes from the identity source, never from tool arguments. */
 export interface Principal {
   subject: string;
   role: string;
   attributes: Record<string, string>;
+  /**
+   * The registered agent acting for the person (OAuth `act.sub` on HTTP, GDM_AGENT on stdio).
+   * Undefined when the person calls with no agent identity.
+   */
+  agent?: string;
+  /** OAuth client the call came through, when known. */
+  clientId?: string;
 }
 
 export function loadPolicy(path: string): Policy {
@@ -101,6 +145,44 @@ export function columnMode(role: RolePolicy, table: string, column: string): Col
 
 export function tableAllowed(role: RolePolicy, table: string): boolean {
   return Object.hasOwn(role.tables, table);
+}
+
+/**
+ * The stricter of two column modes. mask and aggregate_only restrict in different ways
+ * (no value at all vs. only group statistics), so together they leave nothing: deny.
+ */
+export function meetMode(a: ColumnMode, b: ColumnMode): ColumnMode {
+  if (a === b) return a;
+  if (a === "allow") return b;
+  if (b === "allow") return a;
+  return "deny";
+}
+
+/**
+ * What a person can do through an agent: tables both allow, each column at the stricter mode,
+ * the person's row filters, actions both allow. Layer 1 and layer 2 then work on this role
+ * exactly as on any other.
+ */
+export function effectiveRole(role: RolePolicy, agent: AgentPolicy): RolePolicy {
+  const tables: RolePolicy["tables"] = {};
+  for (const [table, tp] of Object.entries(role.tables)) {
+    const ap = agent.tables[table];
+    if (!ap) continue;
+    const keys = new Set(["*", ...Object.keys(tp.columns), ...Object.keys(ap.columns)]);
+    const columns: Record<string, ColumnMode> = {};
+    for (const k of keys) {
+      const rm = tp.columns[k] ?? tp.columns["*"] ?? "deny";
+      const am = ap.columns[k] ?? ap.columns["*"] ?? "deny";
+      columns[k] = meetMode(rm, am);
+    }
+    tables[table] = { columns, ...(tp.row_filter ? { row_filter: tp.row_filter } : {}) };
+  }
+  return {
+    description: role.description,
+    tables,
+    quotas: role.quotas,
+    actions: role.actions.filter((a) => agent.actions.includes(a)),
+  };
 }
 
 /** Validates the policy against the real catalog so a typo cannot silently widen access. */
@@ -132,6 +214,20 @@ export function checkPolicyAgainstCatalog(
   for (const [name, a] of Object.entries(policy.actions)) {
     for (const r of a.approval.approver_roles) {
       if (!policy.roles[r]) problems.push(`action ${name}: unknown approver role ${r}`);
+    }
+  }
+  for (const [name, ag] of Object.entries(policy.agents)) {
+    for (const r of ag.used_by_roles) if (!policy.roles[r]) problems.push(`agent ${name}: unknown role ${r}`);
+    for (const a of ag.actions) if (!policy.actions[a]) problems.push(`agent ${name}: unknown action ${a}`);
+    for (const [table, tp] of Object.entries(ag.tables)) {
+      const cols = catalog.get(table);
+      if (!cols) {
+        problems.push(`agent ${name}: unknown table ${table}`);
+        continue;
+      }
+      for (const col of Object.keys(tp.columns)) {
+        if (col !== "*" && !cols.includes(col)) problems.push(`agent ${name}: unknown column ${table}.${col}`);
+      }
     }
   }
   for (const [table, key] of Object.entries(policy.entities)) {

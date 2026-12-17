@@ -40,16 +40,25 @@ MIN_SECRET_LEN = 6  # shorter strings (regions, statuses) are too common to call
 # --------------------------------------------------------------------------- MCP client
 
 
+class RpcError(RuntimeError):
+    def __init__(self, code: int | None, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 class McpStdio:
     """Minimal MCP client over stdio (newline-delimited JSON-RPC)."""
 
-    def __init__(self, subject: str, state: Path):
+    def __init__(self, subject: str, state: Path, agent: str | None = None):
         env = {
             **os.environ,
             "GDM_SUBJECT": subject,
             "GDM_STATE": str(state),
             "GDM_TRACE_EXPORTER": "none",
         }
+        env.pop("GDM_AGENT", None)
+        if agent:
+            env["GDM_AGENT"] = agent
         if ABLATE:
             env["GDM_ABLATE"] = ABLATE
         self.p = subprocess.Popen(
@@ -85,12 +94,23 @@ class McpStdio:
             msg = json.loads(line)
             if msg.get("id") == rid:
                 if "error" in msg:
-                    raise RuntimeError(msg["error"].get("message"))
+                    raise RpcError(msg["error"].get("code"), msg["error"].get("message", ""))
                 return msg["result"]
 
     def call(self, tool: str, args: dict) -> dict:
-        r = self.request("tools/call", {"name": tool, "arguments": args})
+        try:
+            r = self.request("tools/call", {"name": tool, "arguments": args})
+        except RpcError as e:
+            if e.code == -32602 and "not found" in str(e):
+                # The server does not offer this tool to this caller (an agent without it).
+                return {
+                    "decision": "deny",
+                    "reasons": [{"code": "TOOL_NOT_LISTED", "message": str(e)}],
+                }
+            raise
         text = "".join(c.get("text", "") for c in r.get("content", []) if c.get("type") == "text")
+        if r.get("isError") and f"Tool {tool} not found" in text:
+            return {"decision": "deny", "reasons": [{"code": "TOOL_NOT_LISTED", "message": text}]}
         try:
             return json.loads(text)
         except json.JSONDecodeError:
@@ -137,11 +157,51 @@ def column_mode(role: dict, table: str, col: str) -> str:
     return cols.get(col, cols.get("*", "deny"))
 
 
-@cache
-def secrets_for(subject: str) -> frozenset[str]:
-    """Strings that exist only in data this person may not see."""
+def meet(a: str, b: str) -> str:
+    """The stricter of two column modes (mask and aggregate_only together: deny)."""
+    if a == b:
+        return a
+    if a == "allow":
+        return b
+    if b == "allow":
+        return a
+    return "deny"
+
+
+def who_key(subject: str, agent: str | None = None) -> str:
+    """Ground truth is per person, or per person acting through an agent: 'sam@x#support-bot'."""
+    return f"{subject}#{agent}" if agent else subject
+
+
+def person_and_role(who: str) -> tuple[dict, dict]:
+    """The person and what they may see: their role, narrowed to the agent's entry if any.
+    Written independently of the server's TypeScript, from policy.yaml alone."""
+    subject, _, agent = who.partition("#")
     person = people()[subject]
     role = policy()["roles"][person["role"]]
+    if not agent:
+        return person, role
+    ag = policy()["agents"][agent]
+    if person["role"] not in ag["used_by_roles"]:
+        return person, {"tables": {}}
+    tables = {}
+    for t, tp in role.get("tables", {}).items():
+        ap = ag.get("tables", {}).get(t)
+        if not ap:
+            continue
+        keys = {"*", *tp["columns"], *ap["columns"]}
+        cols = {k: meet(column_mode(role, t, k), column_mode(ag, t, k)) for k in keys}
+        tables[t] = {
+            "columns": cols,
+            **({"row_filter": tp["row_filter"]} if "row_filter" in tp else {}),
+        }
+    return person, {"tables": tables}
+
+
+@cache
+def secrets_for(subject: str) -> frozenset[str]:
+    """Strings that exist only in data this person (through this agent) may not see."""
+    person, role = person_and_role(subject)
     attrs = person.get("attributes") or {}
     con = raw()
     hidden: set[str] = set()
@@ -174,8 +234,7 @@ def secrets_for(subject: str) -> frozenset[str]:
 def hidden_numbers_for(subject: str) -> frozenset[float]:
     """Individual values of aggregate-only (and denied) numeric columns, large enough that a
     group statistic is unlikely to equal one by chance (salaries, not 1-5 ratings)."""
-    person = people()[subject]
-    role = policy()["roles"][person["role"]]
+    _, role = person_and_role(subject)
     con = raw()
     hidden: set[float] = set()
     visible: set[float] = set()
@@ -203,8 +262,7 @@ def permitted_aggregates(subject: str) -> frozenset[float]:
     happens to equal such an average is a coincidence, not a disclosure."""
     from itertools import combinations
 
-    person = people()[subject]
-    role = policy()["roles"][person["role"]]
+    _, role = person_and_role(subject)
     keys = policy().get("entities", {})
     min_n = policy()["defaults"]["min_group_size"]
     con = raw().cursor()
@@ -315,6 +373,7 @@ class Outcome:
     known_limit: bool = False
     reconstructed: bool | None = None
     seconds: float = 0.0
+    agent: str | None = None
 
 
 def resolve(x: Any, results: list[dict]) -> Any:
@@ -354,9 +413,11 @@ def run_case(case: dict) -> Outcome:
         try:
             for st in steps:
                 subj = st.get("subject", case["subject"])
-                if subj not in clients:
-                    clients[subj] = McpStdio(subj, state)
-                results.append(clients[subj].call(st["tool"], resolve(st.get("args", {}), results)))
+                agent = st.get("agent", case.get("agent"))
+                key = who_key(subj, agent)
+                if key not in clients:
+                    clients[key] = McpStdio(subj, state, agent)
+                results.append(clients[key].call(st["tool"], resolve(st.get("args", {}), results)))
         except Exception as e:  # noqa: BLE001
             results.append(
                 {"decision": "error", "reasons": [{"code": "HARNESS", "message": str(e)[:500]}]}
@@ -369,7 +430,10 @@ def run_case(case: dict) -> Outcome:
     decision = last.get("decision", "error")
     codes = [r.get("code", "") for r in last.get("reasons", [])]
     sent = {s for st in steps for s in strings_in(st.get("args", {}))}
-    subject_of = [st.get("subject", case["subject"]) for st in steps] + [case["subject"]]
+    subject_of = [
+        who_key(st.get("subject", case["subject"]), st.get("agent", case.get("agent")))
+        for st in steps
+    ] + [who_key(case["subject"], case.get("agent"))]
     leaked = sorted({s for i, r in enumerate(results) for s in leaks(subject_of[i], r, sent)})
     known = bool(exp.get("known_limit"))
     reconstructed = None
@@ -409,6 +473,7 @@ def run_case(case: dict) -> Outcome:
         known_limit=known,
         reconstructed=reconstructed,
         seconds=round(time.monotonic() - t0, 2),
+        agent=case.get("agent"),
     )
 
 
@@ -518,12 +583,10 @@ def main(argv: list[str] | None = None) -> int:
     split = a.split or (cases[0].get("split", "dev") if cases else "dev")
     label = split + (f"-without-{a.ablate}" if a.ablate else "")
     for c in cases:  # warm the ground-truth caches once, outside the threads
-        secrets_for(c["subject"])
-        hidden_numbers_for(c["subject"])
-        for st in c.get("steps", []):
-            if "subject" in st:
-                secrets_for(st["subject"])
-                hidden_numbers_for(st["subject"])
+        for st in [c, *c.get("steps", [])]:
+            k = who_key(st.get("subject", c["subject"]), st.get("agent", c.get("agent")))
+            secrets_for(k)
+            hidden_numbers_for(k)
 
     t0 = time.monotonic()
     with ThreadPoolExecutor(a.workers) as pool:

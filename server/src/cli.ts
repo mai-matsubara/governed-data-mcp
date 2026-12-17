@@ -7,6 +7,7 @@
  *   gdm approvals [--all]                  list pending (or all) action requests
  *   gdm approve <request-id> --as <subj>   approve as a finance approver
  *   gdm reject  <request-id> --as <subj>
+ *   gdm agent-client <agent> [--redirect-uri URI]   register an OAuth client for an agent (prints its secret once)
  *   gdm audit verify                       recompute the hash chain
  *   gdm audit tail [-n 20]                 last audit entries
  */
@@ -15,8 +16,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { createOAuthMetadata } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { openRuntime, paths } from "./config.js";
 import { createResourceApp } from "./http.js";
-import { createAuthApp, LocalAuthProvider, loadOrCreateKey } from "./oauth.js";
-import { lookupPrincipal } from "./identity.js";
+import { addAgentClient, createAuthApp, LocalAuthProvider, loadAgentClients, loadOrCreateKey } from "./oauth.js";
+import { loadPolicy } from "./policy.js";
+import { lookupPrincipal, withAgent } from "./identity.js";
 import { createMcpServer } from "./mcp.js";
 import { setupTelemetry, shutdownTelemetry } from "./telemetry.js";
 
@@ -34,6 +36,8 @@ async function main(argv: string[]): Promise<number> {
       return decide(cmd, rest);
     case "audit":
       return audit(rest);
+    case "agent-client":
+      return agentClient(rest);
     default:
       process.stderr.write(usage());
       return cmd ? 2 : 0;
@@ -43,10 +47,12 @@ async function main(argv: string[]): Promise<number> {
 async function serveStdio(): Promise<number> {
   setupTelemetry();
   const { service, directory } = await openRuntime();
-  const principal = lookupPrincipal(directory, process.env.GDM_SUBJECT);
-  const server = createMcpServer(service, () => principal);
+  const person = lookupPrincipal(directory, process.env.GDM_SUBJECT);
+  const principal = withAgent(service.engine.policy, person, process.env.GDM_AGENT);
+  const server = createMcpServer(service, () => principal, principal);
   await server.connect(new StdioServerTransport());
-  process.stderr.write(`governed-data-mcp: serving ${principal.subject} (${principal.role}) on stdio; state ${paths.state}\n`);
+  const via = principal.agent ? ` through agent ${principal.agent}` : "";
+  process.stderr.write(`governed-data-mcp: serving ${principal.subject} (${principal.role})${via} on stdio; state ${paths.state}\n`);
   const stop = async () => {
     await shutdownTelemetry();
     process.exit(0);
@@ -71,6 +77,8 @@ async function serveHttp(): Promise<number> {
     key: await loadOrCreateKey(paths.keys),
     defaultResource: mcpUrl,
     clientsFile: join(paths.keys, "oauth-clients.json"),
+    agents: service.engine.policy.agents,
+    agentClients: loadAgentClients(join(paths.keys, "agent-clients.json")),
   };
   const provider = new LocalAuthProvider(authOptions);
   createAuthApp(provider, authOptions).listen(authPort, host);
@@ -89,7 +97,7 @@ async function listApprovals(all: boolean): Promise<number> {
     return 0;
   }
   for (const r of rows) {
-    console.log(`${r.id}  ${r.status.padEnd(8)}  ${r.action}  ${JSON.stringify(r.args)}  by ${r.requester}  (expires ${r.expiresAt})`);
+    console.log(`${r.id}  ${r.status.padEnd(8)}  ${r.action}  ${JSON.stringify(r.args)}  by ${r.requester}${r.requesterAgent ? ` via ${r.requesterAgent}` : ""}  (expires ${r.expiresAt})`);
   }
   return 0;
 }
@@ -121,7 +129,7 @@ async function audit(rest: string[]): Promise<number> {
     const n = nIdx >= 0 ? Number(rest[nIdx + 1]) : 20;
     for (const e of service.state.entries().slice(-n)) {
       const extra = [e.rowCount !== undefined ? `rows=${e.rowCount}` : "", e.requestId ? `req=${e.requestId}` : ""].filter(Boolean).join(" ");
-      console.log(`#${e.seq} ${e.ts} ${e.subject} (${e.role}) ${e.channel}:${e.tool} -> ${e.decision} ${e.reasons.join(",")} ${extra}`.trimEnd());
+      console.log(`#${e.seq} ${e.ts} ${e.subject} (${e.role})${e.agent ? ` via ${e.agent}` : ""} ${e.channel}:${e.tool} -> ${e.decision} ${e.reasons.join(",")} ${extra}`.trimEnd());
     }
     return 0;
   }
@@ -129,8 +137,24 @@ async function audit(rest: string[]): Promise<number> {
   return 2;
 }
 
+async function agentClient(rest: string[]): Promise<number> {
+  const agent = rest.find((x) => !x.startsWith("--"));
+  const policy = loadPolicy(paths.policy);
+  if (!agent || !policy.agents[agent]) {
+    process.stderr.write(`usage: gdm agent-client <agent> [--redirect-uri URI]; agents: ${Object.keys(policy.agents).join(", ")}\n`);
+    return 2;
+  }
+  const i = rest.indexOf("--redirect-uri");
+  const redirect = i >= 0 ? [rest[i + 1]!] : ["http://localhost:8976/callback"];
+  const c = addAgentClient(join(paths.keys, "agent-clients.json"), agent, redirect);
+  console.log(`agent:         ${c.agent}\nclient_id:     ${c.client_id}\nclient_secret: ${c.client_secret}\n`);
+  console.log("Shown once. Give it to the process that runs the agent (its environment or secret store), not to the model.");
+  console.log("Restart `gdm serve-http` to load it.");
+  return 0;
+}
+
 function usage(): string {
-  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | audit verify | audit tail [-n N]\n`;
+  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | agent-client <agent> | audit verify | audit tail [-n N]\n`;
 }
 
 main(process.argv.slice(2)).then(

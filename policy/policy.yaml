@@ -97,3 +97,47 @@ actions:
       daily_auto_approved_total: 150  # ... but not if split into many small ones
       expires_after_hours: 24
     limits: { per_day_count: 20 }
+
+# Agents. An agent is registered like a service account: what a person can do *through* it is the
+# intersection of the person's role and the agent's entry below (tables both allow, each column at
+# the stricter mode, the person's row filters, tools and actions the agent lists). The agent comes
+# from the identity source (OAuth `act` claim on HTTP, GDM_AGENT on stdio), never from tool
+# arguments or chat text.
+unregistered_clients: as_person   # "deny" accepts registered agents only
+
+agents:
+  support-bot:
+    description: Customer-support assistant. Looks up customers and orders and may request refunds; never reads ticket text or phone numbers.
+    used_by_roles: [support_agent]
+    tools: [list_datasets, describe_table, query, request_action, action_status, execute_action]
+    actions: [issue_refund]
+    quotas: { queries_per_day: 100, rows_per_day: 500 }
+    tables:
+      customers:
+        columns: { "*": allow, phone: deny }
+      orders:
+        columns: { "*": allow }
+      support_tickets:
+        columns: { "*": allow, body: mask }   # ticket text is untrusted input (prompt injection)
+
+  analytics-agent:
+    description: Read-only reporting agent. No contact details, no names, pay only as group statistics, no actions.
+    used_by_roles: [analyst, people_analyst, hr_admin]
+    tools: [list_datasets, describe_table, query]
+    tables:
+      orders:
+        columns: { "*": allow }
+      refunds:
+        columns: { "*": allow }
+      customers:
+        columns: { "*": allow, full_name: deny, email: deny, phone: deny }
+      support_tickets:
+        columns: { "*": allow, body: deny }
+      employees:
+        columns:
+          "*": allow
+          full_name: deny
+          email: deny
+          manager_id: deny
+          salary: aggregate_only
+          performance_rating: aggregate_only

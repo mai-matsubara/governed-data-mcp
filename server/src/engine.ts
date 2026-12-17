@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { analyzeParsed, AGGREGATE_FUNCTIONS, type Analysis } from "./analyze.js";
 import { decideStatic, type Reason } from "./decide.js";
-import { checkPolicyAgainstCatalog, columnMode, type Policy, type Principal, type RolePolicy } from "./policy.js";
+import { checkPolicyAgainstCatalog, columnMode, effectiveRole, type Policy, type Principal, type RolePolicy } from "./policy.js";
 
 export const MASK_VALUE = "***";
 
@@ -100,7 +100,21 @@ export class Engine {
     await lockDown(this.parser);
   }
 
+  /**
+   * What the principal may do: the person's role, narrowed to the agent's limits when an agent
+   * acts for them. Undefined (nothing allowed) for an unknown role, an unknown agent, or an agent
+   * the person's role may not use.
+   */
   role(principal: Principal): RolePolicy | undefined {
+    const role = this.personRole(principal);
+    if (!role || principal.agent === undefined) return role;
+    const agent = this.opts.policy.agents[principal.agent];
+    if (!agent || !agent.used_by_roles.includes(principal.role)) return undefined;
+    return effectiveRole(role, agent);
+  }
+
+  /** The person's own role, ignoring any agent. */
+  personRole(principal: Principal): RolePolicy | undefined {
     return this.opts.policy.roles[principal.role];
   }
 
@@ -150,7 +164,7 @@ export class Engine {
       analysis = await this.analyze(sql, role);
       const d = decideStatic(analysis, role, this.opts.policy.entities);
       const summary = { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape };
-      if (!d.allowed) return { decision: "deny", reasons: d.reasons, analysis: summary };
+      if (!d.allowed) return { decision: "deny", reasons: this.attribute(principal, analysis, d.reasons), analysis: summary };
       if (d.aggregateRelations.length) {
         const small = await this.groupSizeCheck(con, analysis, d.aggregateRelations);
         if (small) return { decision: "deny", reasons: [small], analysis: summary };
@@ -173,6 +187,16 @@ export class Engine {
     } catch (err) {
       return { decision: "error", reasons: [{ code: "QUERY_FAILED", message: String((err as Error).message ?? err) }] };
     }
+  }
+
+  /** Marks the reasons the person's own role would not have produced: the agent's limits. */
+  private attribute(principal: Principal, analysis: Analysis, reasons: Reason[]): Reason[] {
+    if (principal.agent === undefined) return reasons;
+    const own = this.personRole(principal);
+    if (!own) return reasons;
+    const mine = decideStatic(analysis, own, this.opts.policy.entities).reasons;
+    const same = (a: Reason, b: Reason) => a.code === b.code && a.table === b.table && a.column === b.column && a.clause === b.clause;
+    return reasons.map((r) => (mine.some((m) => same(m, r)) ? r : { ...r, deniedBy: "agent" as const }));
   }
 
   /**
@@ -258,7 +282,7 @@ export class Engine {
 
   private database(principal: Principal, role: RolePolicy): Promise<DuckDBConnection> {
     const key = this.layers.roleDatabase
-      ? JSON.stringify([principal.role, filterAttributes(role, principal)])
+      ? JSON.stringify([principal.role, principal.agent ?? null, filterAttributes(role, principal)])
       : "__raw__";
     let db = this.dbs.get(key);
     if (!db) {
