@@ -98,7 +98,7 @@ SELECT avg(e1.salary) FROM employees e1 JOIN employees e2 USING (department) WHE
 |---|---|
 | `list_datasets`, `describe_table` | what this person can see; each column marked `allow`, `mask` or `aggregate_only` |
 | `query` | one read-only SELECT (DuckDB SQL), checked before it runs; denials carry reason codes |
-| `request_action` | asks for a change (here: `issue_refund`); nothing happens yet |
+| `request_action` | asks for a change (here: `issue_refund`); nothing happens yet. An optional `idempotency_key` makes a retry return the first request |
 | `action_status`, `execute_action` | runs an approved request, once, with exactly the approved arguments |
 
 Approving is **not** an MCP tool. It happens in the `gdm` CLI, by a person with an approver role.
@@ -166,8 +166,8 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (304 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
-another person executing, expiry, rejection, split refunds), quotas, audit-chain tampering, the OAuth flow and token
+The rest is covered by `npm test` (319 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
 [`reports/baseline-dev.json`](reports/baseline-dev.json): a case that passed before and fails now blocks the
@@ -267,6 +267,27 @@ GDM_PG_ADMIN_URL=postgres://postgres:<that password>@127.0.0.1:55432/gdm node se
 GDM_BACKEND=postgres GDM_SUBJECT=sam@corp.example GDM_AGENT=support-bot node server/dist/src/cli.js serve
 ```
 
+### Calls at the same time
+
+Every limit here is a read followed by a write (count today's queries, then log one; sum the refunds on an order,
+then record one), with a database call in between. Tests that send calls together were written before the fix
+and failed on the code before it:
+
+| Sent together | Expected | Before | Now |
+|---|---|---|---|
+| 5 queries with 1 left of the daily 50 | 1 allowed | 5 allowed | 1 |
+| 2 queries of 400 rows on a 500-row budget | at most 500 rows | 800 rows | 400, the other refused |
+| 5 refund requests of 45, auto-approved up to 150 a day | 3 automatic | 5 (225) | 3 |
+| 4 requests with 1 left of the daily 20 | 1 | 4 | 1 |
+| 2 approved refunds of 60% of one order | 1 executed | 1 in natural runs; 2 (120% refunded) when both lookups answer at once or through two server processes on one state file | 1 |
+
+The check and the write now happen in one SQLite `BEGIN IMMEDIATE` transaction; quotas reserve a call and its rows
+before the query runs and settle with its audit entry. Retries of `request_action` with the same
+`idempotency_key` return the first request. A request, approval or refund now commits together with its audit
+entry: before, with the audit write failing, the caller got an error but the refund was recorded with no entry.
+Not covered: a real payment API (it cannot join the transaction; that needs an outbox), and servers on several
+machines. Details in [ADR 0010](docs/adr/0010-concurrency-and-idempotency.md).
+
 How this maps to a managed cloud (service accounts without keys, IAM database authentication, BigQuery authorized
 views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing here is deployed.
 
@@ -281,6 +302,7 @@ views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing
 | tokens for other services, forged or expired tokens | a prompt injection that makes the assistant *say* something misleading with data it may see |
 | reading the server's environment, settings or files from SQL | a stolen agent token, within that agent's limits until it expires (no DPoP / mTLS binding) |
 | an agent doing more than both its registration and the person allow | agents delegating to agents |
+| limits, refunds and approvals under calls sent together, from one process or several on one state file | a payment system's own double execution; servers on several machines ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md)) |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
@@ -288,7 +310,8 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 [approvals, quotas, audit](docs/adr/0004-approvals-quotas-audit.md) · [OAuth](docs/adr/0005-oauth.md) ·
 [policy in the prompt vs in the tool](docs/adr/0006-prompt-vs-tool.md) ·
 [agent identity](docs/adr/0007-agent-identity.md) · [the database as layer 2](docs/adr/0008-database-enforced-layer-2.md) ·
-[cloud mapping](docs/adr/0009-cloud-mapping.md)
+[cloud mapping](docs/adr/0009-cloud-mapping.md) ·
+[concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md)
 
 ## Development
 

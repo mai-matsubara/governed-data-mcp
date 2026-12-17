@@ -66,8 +66,8 @@ jobs:
       - run: npm ci && npm run build
         working-directory: server
       - run: node --disable-warning=ExperimentalWarning server/dist/src/cli.js pg-setup
-      - name: Postgres tests (database alone, analyzer off)
-        run: npx vitest run test/pg.test.ts
+      - name: Postgres tests (database alone, analyzer off; refunds executed together)
+        run: npx vitest run test/pg.test.ts test/concurrency.test.ts
         working-directory: server
       - name: Cases on Postgres, with and without the analyzer (informational)
         env:

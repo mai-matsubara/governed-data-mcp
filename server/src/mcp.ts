@@ -78,10 +78,15 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf, prin
       inputSchema: {
         action: z.string().describe("action name from list_datasets, e.g. issue_refund"),
         args: z.record(z.string(), z.unknown()).describe("action arguments, e.g. {order_id, amount, reason}"),
+        idempotency_key: z
+          .string()
+          .optional()
+          .describe("optional; send the same key when retrying, and you get the first request back instead of a second one"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ action, args }, extra) => text(await service.requestAction(principalOf(extra), action, args)),
+    async ({ action, args, idempotency_key }, extra) =>
+      text(await service.requestAction(principalOf(extra), action, args, idempotency_key)),
   );
 
   register(

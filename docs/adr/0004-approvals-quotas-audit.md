@@ -28,3 +28,7 @@ never result data.
 
 This detects tampering by anyone without the ability to rewrite the whole tail consistently; it is not a
 substitute for shipping the log to write-once storage, which a deployment would add.
+
+Calls that arrive at the same time, retries and a failing audit write are handled in
+[ADR 0010](0010-concurrency-and-idempotency.md): checks and writes in one transaction, quotas reserved before a
+query runs, and state changes committed together with their audit entry.

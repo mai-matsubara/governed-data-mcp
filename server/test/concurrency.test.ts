@@ -197,3 +197,99 @@ describe("quotas under concurrent queries", () => {
     expect(results.flatMap(codes)).toEqual(["QUOTA_EXCEEDED"]);
   });
 });
+
+describe("quota reservations", () => {
+  it("a query that fails still settles its reservation into one audit entry", async () => {
+    const real = svc.engine.query.bind(svc.engine);
+    svc.engine.query = async () => {
+      throw new Error("connection lost");
+    };
+    const r = await svc.query(cory, "SELECT 1");
+    expect(r.decision).toBe("error");
+    svc.engine.query = real;
+    expect(state.db.prepare("SELECT count(*) AS n FROM quota_reservations").get()).toEqual({ n: 0 });
+    expect(state.usageToday(cory.subject, "query", "2026-12-16")).toEqual({ calls: 1, rows: 0 });
+  });
+
+  it("a reservation left by a process that died stops counting when it expires", () => {
+    state.reserve(
+      { id: "Q-dead", subject: cory.subject, tool: "query", day: "2026-12-16", expiresAt: "2026-12-16T10:10:00.000Z" },
+      () => 500,
+    );
+    expect(state.usageToday(cory.subject, "query", "2026-12-16", undefined, "2026-12-16T10:05:00.000Z")).toEqual({ calls: 1, rows: 500 });
+    expect(state.usageToday(cory.subject, "query", "2026-12-16", undefined, "2026-12-16T10:11:00.000Z")).toEqual({ calls: 0, rows: 0 });
+  });
+});
+
+describe("idempotency keys on request_action", () => {
+  it("a retry with the same key returns the first request, also when sent together", async () => {
+    const o = await emeaOrder(500);
+    const args = { order_id: o.order_id, amount: 300, reason: "damaged" };
+    const first = await svc.requestAction(sam, "issue_refund", args, "ticket-4411");
+    const again = await svc.requestAction(sam, "issue_refund", args, "ticket-4411");
+    expect(again).toMatchObject({ decision: "pending", requestId: first.requestId, replayed: true });
+    const together = await Promise.all([0, 1, 2].map(() => svc.requestAction(sam, "issue_refund", { ...args, reason: "late" }, "ticket-4412")));
+    expect(new Set(together.map((r) => r.requestId)).size).toBe(1);
+    expect(state.listRequests("pending")).toHaveLength(2);
+  });
+
+  it("the same key with different arguments is refused", async () => {
+    const o = await emeaOrder(500);
+    await svc.requestAction(sam, "issue_refund", { order_id: o.order_id, amount: 300, reason: "damaged" }, "k1");
+    const r = await svc.requestAction(sam, "issue_refund", { order_id: o.order_id, amount: 310, reason: "damaged" }, "k1");
+    expect(codes(r)).toEqual(["IDEMPOTENCY_KEY_REUSED"]);
+    expect(state.listRequests()).toHaveLength(1);
+  });
+
+  it("keys belong to one person: another person's key creates their own request", async () => {
+    const o = await emeaOrder(500);
+    const a = await svc.requestAction(sam, "issue_refund", { order_id: o.order_id, amount: 300, reason: "x" }, "shared");
+    const sky = who("sky@corp.example");
+    const r = await svc.requestAction(sky, "issue_refund", { order_id: o.order_id, amount: 300, reason: "x" }, "shared");
+    expect(codes(r)).toEqual(["ORDER_NOT_VISIBLE"]); // sky's own checks run; sam's request is not returned
+    expect(r.requestId).toBeUndefined();
+    expect(a.decision).toBe("pending");
+  });
+});
+
+describe("when the audit log cannot be written", () => {
+  function breakAudit() {
+    const db = state.db;
+    db.exec(`CREATE TRIGGER audit_full BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    return () => db.exec("DROP TRIGGER audit_full");
+  }
+
+  it("a query fails without returning rows", async () => {
+    const restore = breakAudit();
+    await expect(svc.query(cory, "SELECT order_id FROM orders LIMIT 3")).rejects.toThrow(/disk full/);
+    restore();
+    // Its reservation was not settled, so it keeps counting until it expires: the quota errs on
+    // the side of refusing.
+    expect(state.usageToday(cory.subject, "query", "2026-12-16", undefined, "2026-12-16T10:00:00Z")).toEqual({ calls: 1, rows: 500 });
+  });
+
+  it("no request is created, approved or executed without its audit entry", async () => {
+    const o = await emeaOrder(500);
+    const args = { order_id: o.order_id, amount: 300, reason: "damaged" };
+    let restore = breakAudit();
+    await expect(svc.requestAction(sam, "issue_refund", args)).rejects.toThrow(/disk full/);
+    restore();
+    expect(state.listRequests()).toHaveLength(0);
+
+    const id = String((await svc.requestAction(sam, "issue_refund", args)).requestId);
+    restore = breakAudit();
+    await expect(svc.decide(fin, id, "approve")).rejects.toThrow(/disk full/);
+    restore();
+    expect(state.getRequest(id)?.status).toBe("pending");
+
+    await svc.decide(fin, id, "approve");
+    restore = breakAudit();
+    await expect(svc.executeAction(sam, id, args)).rejects.toThrow(/disk full/);
+    restore();
+    expect(state.getRequest(id)?.status).toBe("approved");
+    expect(refundedTotal(o.order_id)).toBe(0);
+
+    expect((await svc.executeAction(sam, id, args)).decision).toBe("executed");
+    expect(state.verify()).toMatchObject({ ok: true });
+  });
+});
