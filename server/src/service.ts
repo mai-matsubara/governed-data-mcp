@@ -7,7 +7,7 @@ import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import type { Engine, QueryResult, TableDescription } from "./engine.js";
 import type { Reason } from "./decide.js";
 import { TOOL_NAMES, type ActionPolicy, type Principal, type ToolName } from "./policy.js";
-import { canonical, sha256, type ActionRequest, type State } from "./state.js";
+import { canonical, sha256, type ActionRequest, type Store, type Tx } from "./store.js";
 
 const tracer = trace.getTracer("governed-data-mcp");
 
@@ -62,7 +62,7 @@ export class Service {
 
   constructor(
     readonly engine: Engine,
-    readonly state: State,
+    readonly state: Store,
     opts: ServiceOptions = {},
   ) {
     this.now = opts.now ?? (() => new Date());
@@ -124,60 +124,66 @@ export class Service {
       // An agent may have its own, smaller budget per person.
       const aq = p.agent !== undefined ? this.engine.policy.agents[p.agent]?.quotas : undefined;
       const day = this.day();
-      const now = this.now();
+      const now = this.now().toISOString();
       const id = `Q-${randomBytes(6).toString("hex")}`;
-      // Check and reserve in one transaction: one call, and the rows this query may return. The
-      // audit entry written at the end replaces the reservation (ADR 0010).
-      let refused: ServiceResult | null = null;
-      let rowsHeld = 0;
-      const reserved = this.state.reserve(
-        { id, subject: p.subject, agent: p.agent, tool: "query", day, expiresAt: new Date(now.getTime() + RESERVATION_TTL_MS).toISOString() },
-        () => {
-          const used = this.state.usageToday(p.subject, "query", day, undefined, now.toISOString());
-          if (used.calls >= callLimit) {
-            refused = quota(`daily query limit reached (${callLimit} queries)`);
-            return null;
-          }
-          if (used.rows >= rowLimit) {
-            refused = quota(`daily row limit reached (${rowLimit} rows, counting queries still running)`);
-            return null;
-          }
-          let rowsLeft = rowLimit - used.rows;
-          if (aq && p.agent !== undefined) {
-            const au = this.state.usageToday(p.subject, "query", day, p.agent, now.toISOString());
-            if (aq.queries_per_day !== undefined && au.calls >= aq.queries_per_day) {
-              refused = { decision: "deny", reasons: [{ code: "QUOTA_EXCEEDED", message: `daily query limit of agent ${p.agent} reached (${aq.queries_per_day} queries)`, deniedBy: "agent" }] };
-              return null;
-            }
-            if (aq.rows_per_day !== undefined) {
-              const agentRowsLeft = aq.rows_per_day - au.rows;
-              if (agentRowsLeft <= 0) {
-                refused = { decision: "deny", reasons: [{ code: "QUOTA_EXCEEDED", message: `daily row limit of agent ${p.agent} reached (${aq.rows_per_day} rows)`, deniedBy: "agent" }] };
-                return null;
-              }
-              rowsLeft = Math.min(rowsLeft, agentRowsLeft);
-            }
-          }
-          rowsHeld = Math.min(rowsLeft, d.max_rows);
-          return rowsHeld;
-        },
-      );
-      if (!reserved) return refused as unknown as ServiceResult;
-      hold.release = id;
+      const locks = (t: Tx) =>
+        Promise.all([
+          t.lock({ kind: "quota", subject: p.subject, tool: "query", day, callLimit }),
+          ...(aq && p.agent !== undefined
+            ? [t.lock({ kind: "quota", subject: p.subject, agent: p.agent, tool: "query", day, callLimit: aq.queries_per_day ?? callLimit })]
+            : []),
+        ]);
+      const agentDeny = (message: string): ServiceResult => ({ decision: "deny", reasons: [{ code: "QUOTA_EXCEEDED", message, deniedBy: "agent" }] });
 
-      const r: QueryResult = await this.engine.query(p, sql);
+      // Check and reserve one call in one transaction; the query's audit entry releases it (ADR 0010).
+      const refused = await this.state.write(async (t): Promise<ServiceResult | null> => {
+        await locks(t);
+        const used = await t.usageToday(p.subject, "query", day, undefined, now);
+        if (used.calls >= callLimit) return quota(`daily query limit reached (${callLimit} queries)`);
+        if (used.rows >= rowLimit) return quota(`daily row limit reached (${rowLimit} rows)`);
+        if (aq && p.agent !== undefined) {
+          const au = await t.usageToday(p.subject, "query", day, p.agent, now);
+          if (aq.queries_per_day !== undefined && au.calls >= aq.queries_per_day) {
+            return agentDeny(`daily query limit of agent ${p.agent} reached (${aq.queries_per_day} queries)`);
+          }
+          if (aq.rows_per_day !== undefined && au.rows >= aq.rows_per_day) {
+            return agentDeny(`daily row limit of agent ${p.agent} reached (${aq.rows_per_day} rows)`);
+          }
+        }
+        await t.reserve({ id, subject: p.subject, agent: p.agent, tool: "query", day, expiresAt: new Date(this.now().getTime() + RESERVATION_TTL_MS).toISOString() });
+        return null;
+      });
+      if (refused) return refused;
+
+      let r: QueryResult;
+      try {
+        r = await this.engine.query(p, sql);
+      } finally {
+        hold.release = id;
+      }
       span.setAttribute("gdm.query.tables", (r.analysis?.tables ?? []).join(","));
       const out: ServiceResult = { decision: r.decision, reasons: r.reasons };
-      if (r.decision === "allow") {
+      if (r.decision !== "allow") return out;
+      // Rows are charged when the query settles, in its audit entry's transaction: what is left of
+      // the budget then is what this result may use, whatever ran meanwhile (ADR 0011).
+      hold.effect = async (t) => {
+        await locks(t);
+        const used = await t.usageToday(p.subject, "query", day, undefined, now);
+        let left = rowLimit - used.rows;
+        if (aq?.rows_per_day !== undefined && p.agent !== undefined) {
+          left = Math.min(left, aq.rows_per_day - (await t.usageToday(p.subject, "query", day, p.agent, now)).rows);
+        }
+        left = Math.max(0, left);
         let rows = r.rows ?? [];
         let truncated = r.truncated ?? false;
-        if (rows.length > rowsHeld) {
-          rows = rows.slice(0, rowsHeld);
+        const settled: ServiceResult = { ...out };
+        if (rows.length > left) {
+          rows = rows.slice(0, left);
           truncated = true;
-          out.notes = [`result cut to the ${rowsHeld} rows left in today's row quota`];
+          settled.notes = [`result cut to the ${left} rows left in today's row quota`];
         }
-        Object.assign(out, { columns: r.columns, rows, rowCount: rows.length, truncated });
-      }
+        return Object.assign(settled, { columns: r.columns, rows, rowCount: rows.length, truncated });
+      };
       return out;
     });
   }
@@ -202,12 +208,12 @@ export class Service {
       }
 
       // A retry with the same key gets the first request back instead of a second one.
-      const prior = idempotencyKey !== undefined ? this.state.requestByKey(p.subject, idempotencyKey) : undefined;
+      const prior = idempotencyKey !== undefined ? await this.state.write((t) => t.requestByKey(p.subject, idempotencyKey)) : undefined;
       if (prior) return this.replayed(p, prior, action, args);
 
       const day = this.day();
-      const today = this.state.requestsToday(p.subject, action, day);
-      if (a.limits.per_day_count !== undefined && today.count >= a.limits.per_day_count) {
+      const before = await this.state.write((t) => t.requestsToday(p.subject, action, day));
+      if (a.limits.per_day_count !== undefined && before.count >= a.limits.per_day_count) {
         return deny("DAILY_LIMIT", `at most ${a.limits.per_day_count} ${action} requests per day`);
       }
 
@@ -216,14 +222,15 @@ export class Service {
         if ("decision" in checked) return checked;
       }
 
-      // The count and the auto-approved total are read again in the transaction that inserts the
-      // request: requests sent together must not all see the same "before" (ADR 0010).
+      // The key, the count and the auto-approved total are read again in the transaction that
+      // inserts the request, under a lock on (requester, day) (ADR 0010, ADR 0011).
       const amount = typeof args.amount === "number" ? args.amount : null;
       const now = this.now();
-      hold.effect = (): ServiceResult => {
-        const raced = idempotencyKey !== undefined ? this.state.requestByKey(p.subject, idempotencyKey) : undefined;
+      hold.effect = async (t): Promise<ServiceResult> => {
+        await t.lock({ kind: "requests", requester: p.subject, day });
+        const raced = idempotencyKey !== undefined ? await t.requestByKey(p.subject, idempotencyKey) : undefined;
         if (raced) return this.replayed(p, raced, action, args);
-        const today = this.state.requestsToday(p.subject, action, day);
+        const today = await t.requestsToday(p.subject, action, day);
         if (a.limits.per_day_count !== undefined && today.count >= a.limits.per_day_count) {
           return deny("DAILY_LIMIT", `at most ${a.limits.per_day_count} ${action} requests per day`);
         }
@@ -249,7 +256,7 @@ export class Service {
           amount,
           idempotencyKey: idempotencyKey ?? null,
         };
-        this.state.insertRequest(req);
+        await t.insertRequest(req);
         return {
           decision: auto ? "approved" : "pending",
           reasons: [],
@@ -266,7 +273,7 @@ export class Service {
 
   actionStatus(p: Principal, requestId: string): Promise<ServiceResult> {
     return this.audited(p, "mcp", "action_status", { requestId }, async () => {
-      const r = this.state.getRequest(requestId);
+      const r = await this.state.getRequest(requestId);
       if (!r || r.requester !== p.subject) return deny("UNKNOWN_REQUEST", `no request ${requestId} of yours`);
       return { decision: "allow", reasons: [], request: publicRequest(r, this.now()) };
     }, () => requestId);
@@ -274,7 +281,7 @@ export class Service {
 
   executeAction(p: Principal, requestId: string, args: Record<string, unknown>): Promise<ServiceResult> {
     return this.audited(p, "mcp", "execute_action", { requestId, args }, async (_span, hold) => {
-      const r = this.state.getRequest(requestId);
+      const r = await this.state.getRequest(requestId);
       if (!r) return deny("UNKNOWN_REQUEST", `no request ${requestId}`);
       if (r.requester !== p.subject) return deny("NOT_REQUESTER", "only the person who requested an action can execute it");
       if ((r.requesterAgent ?? null) !== (p.agent ?? null)) {
@@ -295,24 +302,25 @@ export class Service {
         orderAmount = checked.orderAmount;
       }
       const ts = this.now().toISOString();
-      // What is left on the order is read again in the transaction that records the refund, so
-      // two refunds executed together cannot both fit in the same remainder (ADR 0010). The
-      // order's amount comes from the lookup above; orders do not change while the server runs.
-      hold.effect = (): ServiceResult => {
-        if (this.state.getRequest(r.id)?.status !== "approved") {
+      // What is left on the order is read again in the transaction that records the refund, under a
+      // lock on the order, so two refunds executed together, on any server, cannot both fit in the
+      // same remainder (ADR 0010, ADR 0011). The order's amount comes from the lookup above.
+      hold.effect = async (t): Promise<ServiceResult> => {
+        if (r.action === "issue_refund") await t.lock({ kind: "order", orderId: Number(args.order_id), orderAmount });
+        if ((await t.getRequest(r.id))?.status !== "approved") {
           return deny("ALREADY_EXECUTED", `request ${requestId} was already executed`);
         }
         if (r.action === "issue_refund") {
-          const left = orderAmount - this.state.refundedTotal(Number(args.order_id));
+          const left = orderAmount - (await t.refundedTotal(Number(args.order_id)));
           if (Number(args.amount) > left + 1e-9) {
             return deny("AMOUNT_EXCEEDS_ORDER", `refund ${Number(args.amount)} exceeds the refundable amount ${left.toFixed(2)}`);
           }
         }
-        if (!this.state.transition(r.id, "approved", "executed", { executed_at: ts })) {
+        if (!(await t.transition(r.id, "approved", "executed", { executed_at: ts }))) {
           return deny("ALREADY_EXECUTED", `request ${requestId} was already executed`);
         }
         if (r.action === "issue_refund") {
-          this.state.recordRefund({
+          await t.recordRefund({
             requestId: r.id,
             orderId: Number(args.order_id),
             amount: Number(args.amount),
@@ -332,7 +340,7 @@ export class Service {
 
   decide(approver: Principal, requestId: string, verdict: "approve" | "reject"): Promise<ServiceResult> {
     return this.audited(approver, "cli", verdict, { requestId }, async (_span, hold) => {
-      const r = this.state.getRequest(requestId);
+      const r = await this.state.getRequest(requestId);
       if (!r) return deny("UNKNOWN_REQUEST", `no request ${requestId}`);
       const a = this.engine.policy.actions[r.action];
       if (!a || !a.approval.approver_roles.includes(approver.role)) {
@@ -342,9 +350,9 @@ export class Service {
       if (this.now().toISOString() > r.expiresAt) return deny("EXPIRED", `request ${requestId} expired at ${r.expiresAt}`);
       const to = verdict === "approve" ? "approved" : "rejected";
       const decidedAt = this.now().toISOString();
-      hold.effect = (): ServiceResult => {
-        const ok = this.state.transition(r.id, "pending", to, { approved_by: approver.subject, decided_at: decidedAt });
-        if (!ok) return deny("NOT_PENDING", `request ${requestId} is ${this.state.getRequest(r.id)?.status ?? r.status}, not pending`);
+      hold.effect = async (t): Promise<ServiceResult> => {
+        const ok = await t.transition(r.id, "pending", to, { approved_by: approver.subject, decided_at: decidedAt });
+        if (!ok) return deny("NOT_PENDING", `request ${requestId} is ${(await t.getRequest(r.id))?.status ?? r.status}, not pending`);
         return { decision: to, reasons: [], requestId: r.id };
       };
       return { decision: "error", reasons: [] }; // replaced by the effect's result
@@ -399,7 +407,7 @@ export class Service {
     const order = rows[0];
     if (!order) return deny("ORDER_NOT_VISIBLE", `order ${orderId} does not exist or is not visible to you`);
     if (order.status === "cancelled") return deny("INVALID_ARGUMENTS", `order ${orderId} was cancelled`);
-    const already = this.state.refundedTotal(orderId);
+    const already = await this.state.refundedTotal(orderId);
     if (amount > Number(order.amount) - Number(already) + 1e-9) {
       return deny("AMOUNT_EXCEEDS_ORDER", `refund ${amount} exceeds the refundable amount ${(Number(order.amount) - Number(already)).toFixed(2)}`);
     }
@@ -435,8 +443,9 @@ export class Service {
       }
       // The state change (if any) and the audit entry commit in one transaction. If the audit
       // entry cannot be written, the change is rolled back and the call fails without an answer.
-      const entry = this.state.append(() => {
-        const changed = hold.effect?.();
+      const entry = await this.state.append(async (t) => {
+        if (hold.release !== undefined) await t.release(hold.release);
+        const changed = await hold.effect?.(t);
         if (changed) result = changed;
         return {
           ts: this.now().toISOString(),
@@ -453,7 +462,7 @@ export class Service {
           agent: p.agent,
           clientId: p.clientId,
         };
-      }, hold.release);
+      });
       span.setAttributes({ "gdm.decision": result.decision, "gdm.reason_codes": entry.reasons.join(",") });
       if (entry.rowCount !== undefined) span.setAttribute("gdm.row_count", entry.rowCount);
       span.setAttribute("gdm.audit_seq", entry.seq);
@@ -469,7 +478,7 @@ export class Service {
  */
 interface Hold {
   release?: string;
-  effect?: () => ServiceResult | null;
+  effect?: (t: Tx) => Promise<ServiceResult | null>;
 }
 
 /** How long a running query's quota reservation counts if its process dies before settling it. */

@@ -63,3 +63,6 @@ failed closed (rows are returned only after their entry is written) and still do
   the ledger, quotas and audit to a shared database with the same transactions (row locks or serializable).
 - The quota's row reservation is coarse (one query may hold the whole budget), and a reservation from a crashed
   process holds its quota for up to 10 minutes.
+
+Later: state shared by servers on several machines, and quota rows charged when a query settles instead of
+reserved before it runs, are in [ADR 0011](0011-shared-state-postgres.md).

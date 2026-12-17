@@ -166,7 +166,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (319 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (351 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -276,17 +276,41 @@ and failed on the code before it:
 | Sent together | Expected | Before | Now |
 |---|---|---|---|
 | 5 queries with 1 left of the daily 50 | 1 allowed | 5 allowed | 1 |
-| 2 queries of 400 rows on a 500-row budget | at most 500 rows | 800 rows | 400, the other refused |
+| 2 queries of 400 rows on a 500-row budget | at most 500 rows | 800 rows | 400 and 100 |
 | 5 refund requests of 45, auto-approved up to 150 a day | 3 automatic | 5 (225) | 3 |
 | 4 requests with 1 left of the daily 20 | 1 | 4 | 1 |
 | 2 approved refunds of 60% of one order | 1 executed | 1 in natural runs; 2 (120% refunded) when both lookups answer at once or through two server processes on one state file | 1 |
 
-The check and the write now happen in one SQLite `BEGIN IMMEDIATE` transaction; quotas reserve a call and its rows
-before the query runs and settle with its audit entry. Retries of `request_action` with the same
+The check and the write now happen in one transaction; quotas reserve a call before the query runs, and its rows
+are charged when it settles, with its audit entry. Retries of `request_action` with the same
 `idempotency_key` return the first request. A request, approval or refund now commits together with its audit
 entry: before, with the audit write failing, the caller got an error but the refund was recorded with no entry.
-Not covered: a real payment API (it cannot join the transaction; that needs an outbox), and servers on several
-machines. Details in [ADR 0010](docs/adr/0010-concurrency-and-idempotency.md).
+Not covered: a real payment API (it cannot join the transaction; that needs an outbox). Details in
+[ADR 0010](docs/adr/0010-concurrency-and-idempotency.md).
+
+### Several servers
+
+A limit kept in each server's own state holds per server: as expected, three servers with a SQLite file each
+allowed three times the limits (below). So the state can live in Postgres instead (`gdm pg-state-setup`, then
+`GDM_STATE_STORE=postgres`), shared by every server, with its own login that cannot read the data. Three server
+processes per person, calls sent to all of them at once
+([`server/test/multi-server.test.ts`](server/test/multi-server.test.ts)):
+
+| Sent to 3 servers at once | A SQLite file per server | One SQLite file | Shared Postgres |
+|---|---|---|---|
+| 3 approved refunds of 60% of one order | 3 executed (180%) | 1 | 1 |
+| 9 refund requests of 45, auto-approved up to 150 a day | 9 automatic | 3 | 3 |
+| one idempotency key sent to each server | 3 requests | 1 | 1 |
+| 6 queries with 2 left of the daily 50 | 6 allowed | 2 | 2 |
+| audit chain afterwards | three chains | intact | intact |
+
+Each check locks its row first (a quota per person and day, the requests per person and day, an order), and a
+row that does not exist yet is inserted before it is locked, since `SELECT … FOR UPDATE` on a missing row locks
+nothing. Constraints refuse what a missed check would let through (refunds above the order, more reservations than
+the limit, a reused idempotency key, two audit entries after the same one). The audit chain stays one chain by
+locking its head row last in every transaction; that serializes audited writes (about 900 a second on a laptop).
+Not covered: Postgres failover and clock skew between machines. Details in
+[ADR 0011](docs/adr/0011-shared-state-postgres.md).
 
 How this maps to a managed cloud (service accounts without keys, IAM database authentication, BigQuery authorized
 views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing here is deployed.
@@ -302,7 +326,7 @@ views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing
 | tokens for other services, forged or expired tokens | a prompt injection that makes the assistant *say* something misleading with data it may see |
 | reading the server's environment, settings or files from SQL | a stolen agent token, within that agent's limits until it expires (no DPoP / mTLS binding) |
 | an agent doing more than both its registration and the person allow | agents delegating to agents |
-| limits, refunds and approvals under calls sent together, from one process or several on one state file | a payment system's own double execution; servers on several machines ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md)) |
+| limits, refunds and approvals under calls sent together, from one server or several sharing Postgres ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md), [ADR 0011](docs/adr/0011-shared-state-postgres.md)) | a payment system's own double execution; Postgres failover |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
@@ -311,7 +335,8 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 [policy in the prompt vs in the tool](docs/adr/0006-prompt-vs-tool.md) ·
 [agent identity](docs/adr/0007-agent-identity.md) · [the database as layer 2](docs/adr/0008-database-enforced-layer-2.md) ·
 [cloud mapping](docs/adr/0009-cloud-mapping.md) ·
-[concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md)
+[concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md) ·
+[state shared by several servers](docs/adr/0011-shared-state-postgres.md)
 
 ## Development
 
@@ -324,6 +349,7 @@ uv run gdm-eval --ablate analyzer                 # one layer off
 uv run gdm-eval --cases evals/cases/agents.jsonl  # agent cases
 uv run gdm-eval --cases <file> --split holdout    # another case file
 GDM_BACKEND=postgres uv run gdm-eval               # after gdm pg-setup
+GDM_STATE_STORE=postgres node server/dist/src/cli.js serve-http   # state in Postgres, after gdm pg-state-setup
 uv run gdm-demo                                   # regenerate docs/demo.svg
 uv run --extra agent gdm-compare --reps 3 --budget 1  # Phase 4 comparison: needs ANTHROPIC_API_KEY in .env, costs money
 ```
@@ -337,11 +363,12 @@ server/src/analyze.ts       SQL -> column uses (DuckDB parser)
 server/src/decide.ts        column uses + policy -> decision and reason codes
 server/src/engine.ts        group-size check, per-person databases, execution
 server/src/service.ts       tools, approvals, quotas, audit
+server/src/store.ts         state interface; state.ts (SQLite), pgstate.ts (Postgres, shared by servers)
 server/src/mcp.ts           MCP tool definitions
 server/src/oauth.ts         local authorization server, agent clients, token exchange
 server/src/pg.ts            Postgres as layer 2: setup from the policy, per-scope execution
 server/src/http.ts          HTTP transport and token verification
-server/src/cli.ts           gdm: serve, serve-http, approvals, audit, agent-client, pg-setup
+server/src/cli.ts           gdm: serve, serve-http, approvals, audit, agent-client, pg-setup, pg-state-setup
 evals/                     case format, dev cases, model-comparison requests (JSONL)
 reports/                    latest dev results and the regression baseline
 docs/adr/                   design decisions

@@ -166,7 +166,7 @@ describe("audit log", () => {
     const o = await emeaOrder(500);
     const id = String((await svc.requestAction(sam, "issue_refund", { order_id: o.order_id, amount: 200, reason: "x" })).requestId);
     await svc.decide(fin, id, "approve");
-    const e = state.entries();
+    const e = (await state.entries());
     expect(e.map((x) => `${x.tool}:${x.decision}`)).toEqual([
       "list_datasets:allow",
       "query:deny",
@@ -177,7 +177,7 @@ describe("audit log", () => {
     expect(e[1]!.reasons).toEqual(["TABLE_NOT_ALLOWED"]);
     expect(e[3]!.requestId).toBe(id);
     expect(e[4]!.channel).toBe("cli");
-    expect(state.verify()).toEqual({ ok: true, count: 5 });
+    expect((await state.verify())).toEqual({ ok: true, count: 5 });
   });
 
   it("editing or deleting an entry breaks the chain", async () => {
@@ -185,10 +185,10 @@ describe("audit log", () => {
     await svc.query(ana, "SELECT salary FROM employees");
     await svc.query(ana, "SELECT 2");
     state.db.prepare("UPDATE audit SET decision = 'allow' WHERE seq = 2").run();
-    expect(state.verify()).toMatchObject({ ok: false, seq: 2 });
+    expect((await state.verify())).toMatchObject({ ok: false, seq: 2 });
     state.db.prepare("UPDATE audit SET decision = 'deny' WHERE seq = 2").run();
-    expect(state.verify()).toMatchObject({ ok: true });
+    expect((await state.verify())).toMatchObject({ ok: true });
     state.db.prepare("DELETE FROM audit WHERE seq = 2").run();
-    expect(state.verify()).toMatchObject({ ok: false, seq: 3 });
+    expect((await state.verify())).toMatchObject({ ok: false, seq: 3 });
   });
 });

@@ -144,7 +144,7 @@ describe("actions through an agent", () => {
     const req = await svc.requestAction(samBot, "issue_refund", args);
     expect(req.decision).toBe("pending");
     const id = String(req.requestId);
-    expect(state.getRequest(id)!.requesterAgent).toBe("support-bot");
+    expect((await state.getRequest(id))!.requesterAgent).toBe("support-bot");
     expect((await svc.decide(fin, id, "approve")).decision).toBe("approved");
     expect(codes(await svc.executeAction(sam, id, args))).toEqual(["AGENT_MISMATCH"]);
     expect((await svc.executeAction(samBot, id, args)).decision).toBe("executed");
@@ -167,17 +167,17 @@ describe("agent quotas", () => {
 describe("audit and redaction", () => {
   it("entries carry the agent and the client; SQL literals are not logged", async () => {
     await svc.query({ ...samBot, clientId: "client-123" }, "SELECT customer_id FROM customers WHERE email = 'a.b@example.com' AND customer_id > 42");
-    const e = state.entries().at(-1)!;
+    const e = (await state.entries()).at(-1)!;
     expect(e.agent).toBe("support-bot");
     expect(e.clientId).toBe("client-123");
     expect(JSON.stringify(e.args)).not.toContain("a.b@example.com");
     expect(JSON.stringify(e.args)).not.toContain("42");
-    expect(state.verify().ok).toBe(true);
+    expect((await state.verify()).ok).toBe(true);
   });
 
-  it("entries written without an agent hash exactly as before agents existed", () => {
+  it("entries written without an agent hash exactly as before agents existed", async () => {
     const s = new State(":memory:");
-    const e = s.append({ ts: "2026-12-16T00:00:00.000Z", subject: "x", role: "analyst", channel: "mcp", tool: "query", args: {}, decision: "allow", reasons: [] });
+    const e = await s.append(async () => ({ ts: "2026-12-16T00:00:00.000Z", subject: "x", role: "analyst", channel: "mcp", tool: "query", args: {}, decision: "allow", reasons: [] }));
     // Value computed with the Phase 4 code for the same entry.
     expect(e.hash).toBe(LEGACY_HASH);
   });

@@ -1,74 +1,51 @@
 /**
- * Durable state shared by the MCP server and the approvals CLI (separate processes):
- * the audit log (hash-chained), action requests, and executed refunds.
+ * The SQLite store: one state file, shared by the processes on one machine (the MCP server and the
+ * approvals CLI, or several servers). SQLite in WAL mode; every write is one IMMEDIATE
+ * transaction, which takes the file's write lock at the start, so checks and writes from any
+ * process on the file are serialized and the hash chain stays linear.
  *
- * SQLite in WAL mode; every write is its own IMMEDIATE transaction, so the hash chain
- * stays linear even when both processes append.
+ * Within one process the calls share one connection, so they also go through one queue: a
+ * transaction that awaits must not let another call's statements in between.
  */
-import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  auditBody,
+  canonical,
+  GENESIS,
+  rowToEntry,
+  rowToRequest,
+  sha256,
+  verifyChain,
+  type ActionRequest,
+  type AuditEntry,
+  type AuditInput,
+  type Fields,
+  type RequestStatus,
+  type Store,
+  type Tx,
+  type Usage,
+} from "./store.js";
 
-export interface AuditInput {
-  ts: string;
-  subject: string;
-  role: string;
-  /** "mcp" for tool calls, "cli" for approvals. */
-  channel: string;
-  tool: string;
-  args: unknown;
-  decision: string;
-  reasons: string[];
-  rowCount?: number;
-  requestId?: string;
-  traceId?: string;
-  /** Registered agent that acted for the subject, if any. */
-  agent?: string;
-  /** OAuth client the call came through, if known. */
-  clientId?: string;
-}
+export * from "./store.js";
 
-export interface AuditEntry extends AuditInput {
-  seq: number;
-  prevHash: string;
-  hash: string;
-}
-
-export type RequestStatus = "pending" | "approved" | "rejected" | "executed";
-
-export interface ActionRequest {
-  id: string;
-  action: string;
-  args: Record<string, unknown>;
-  argsHash: string;
-  requester: string;
-  requesterRole: string;
-  /** Agent the request came through; execution must come through the same one. */
-  requesterAgent: string | null;
-  createdAt: string;
-  expiresAt: string;
-  status: RequestStatus;
-  approvedBy: string | null;
-  autoApproved: boolean;
-  decidedAt: string | null;
-  executedAt: string | null;
-  amount: number | null;
-  /** Caller-chosen key: the same person sending the same key gets the first request back. */
-  idempotencyKey?: string | null;
-}
-
-const GENESIS = "0".repeat(64);
-
-export class State {
+export class State implements Store {
+  readonly kind = "sqlite" as const;
   readonly db: DatabaseSync;
+  private queue: Promise<unknown> = Promise.resolve();
+  private readonly tx: Tx;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    // Several processes may open a new file at once: wait for the lock (busy_timeout first), and
+    // create the schema in one IMMEDIATE transaction.
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    // Switching to WAL needs the file to itself and does not wait for it: retry for a while.
+    retryLocked(() => this.db.exec("PRAGMA journal_mode = WAL"));
+    retryLocked(() => this.db.exec("BEGIN IMMEDIATE"));
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS audit (
         seq INTEGER PRIMARY KEY,
         ts TEXT NOT NULL,
@@ -114,7 +91,7 @@ export class State {
         agent TEXT,
         tool TEXT NOT NULL,
         day TEXT NOT NULL,
-        rows INTEGER NOT NULL,
+        rows INTEGER NOT NULL, -- unused since ADR 0011: rows are charged when the query settles
         -- A process that dies mid-query leaves its reservation behind; it stops counting here.
         expires_at TEXT NOT NULL
       );
@@ -137,6 +114,8 @@ export class State {
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS requests_idempotency ON requests (requester, idempotency_key) WHERE idempotency_key IS NOT NULL",
     );
+    this.db.exec("COMMIT");
+    this.tx = sqliteTx(this.db);
   }
 
   private addColumn(table: string, column: string, type: string) {
@@ -144,41 +123,41 @@ export class State {
     if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
 
-  close() {
+  async close() {
+    await this.queue.catch(() => {});
     this.db.close();
   }
 
-  private tx<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const out = fn();
-      this.db.exec("COMMIT");
-      return out;
-    } catch (e) {
-      this.db.exec("ROLLBACK");
-      throw e;
-    }
+  /** One call at a time on this connection. */
+  private serial<T>(fn: () => Promise<T> | T): Promise<T> {
+    const run = this.queue.then(fn);
+    this.queue = run.catch(() => {});
+    return run;
   }
 
-  // ---- audit --------------------------------------------------------------
+  write<T>(fn: (t: Tx) => Promise<T>): Promise<T> {
+    return this.serial(async () => {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const out = await fn(this.tx);
+        this.db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        this.db.exec("ROLLBACK");
+        throw e;
+      }
+    });
+  }
 
-  /**
-   * Appends one entry. `release` names a quota reservation that the entry replaces; it is removed
-   * in the same transaction, so the usage it held is never counted twice or not at all.
-   * Given a function, it runs inside the transaction: a state change made there (a refund, a new
-   * request) commits together with its audit entry, or neither does.
-   */
-  append(entry: AuditInput | (() => AuditInput), release?: string): AuditEntry {
-    return this.tx(() => {
-      if (release !== undefined) this.db.prepare("DELETE FROM quota_reservations WHERE id = ?").run(release);
-      const e = typeof entry === "function" ? entry() : entry;
+  append(fn: (t: Tx) => Promise<AuditInput>): Promise<AuditEntry> {
+    return this.write(async (t) => {
+      const e = await fn(t);
       const last = this.db.prepare("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
         | { seq: number; hash: string }
         | undefined;
       const seq = (last?.seq ?? 0) + 1;
       const prevHash = last?.hash ?? GENESIS;
-      const body = auditBody({ ...e, seq });
-      const hash = sha256(prevHash + body);
+      const hash = sha256(prevHash + auditBody({ ...e, seq }));
       this.db
         .prepare(
           `INSERT INTO audit (seq, ts, subject, role, channel, tool, args, decision, reasons, row_count, request_id, trace_id, prev_hash, hash, agent, client_id)
@@ -193,198 +172,124 @@ export class State {
     });
   }
 
-  entries(): AuditEntry[] {
-    const rows = this.db.prepare("SELECT * FROM audit ORDER BY seq").all() as Record<string, unknown>[];
-    return rows.map(rowToEntry);
+  entries(): Promise<AuditEntry[]> {
+    return this.serial(() => (this.db.prepare("SELECT * FROM audit ORDER BY seq").all() as Record<string, unknown>[]).map(rowToEntry));
   }
 
-  /** Recomputes the chain. Returns the first broken sequence number, or null if intact. */
-  verify(): { ok: true; count: number } | { ok: false; seq: number; problem: string } {
-    let prev = GENESIS;
-    let expectSeq = 1;
-    const all = this.entries();
-    for (const e of all) {
-      if (e.seq !== expectSeq) return { ok: false, seq: e.seq, problem: `expected seq ${expectSeq}` };
-      if (e.prevHash !== prev) return { ok: false, seq: e.seq, problem: "prev_hash does not match previous entry" };
-      const hash = sha256(prev + auditBody(e));
-      if (hash !== e.hash) return { ok: false, seq: e.seq, problem: "entry content does not match its hash" };
-      prev = e.hash;
-      expectSeq++;
-    }
-    return { ok: true, count: all.length };
+  async verify() {
+    return verifyChain(await this.entries());
   }
 
-  /**
-   * Usage for quotas: tool calls and rows returned today (UTC) for one subject, plus what queries
-   * still running have reserved.
-   */
-  usageToday(subject: string, tool: string, day: string, agent?: string, now = new Date().toISOString()): { calls: number; rows: number } {
-    const byAgent = agent === undefined ? "" : " AND agent = ?";
-    const params = [subject, tool, day, ...(agent === undefined ? [] : [agent])];
-    const r = this.db
-      .prepare(
-        `SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?${byAgent}`,
-      )
-      .get(...params) as { calls: number; rows: number };
-    const held = this.db
-      .prepare(`SELECT count(*) AS calls, coalesce(sum(rows), 0) AS rows FROM quota_reservations WHERE subject = ? AND tool = ? AND day = ?${byAgent} AND expires_at > ?`)
-      .get(...params, now) as { calls: number; rows: number };
-    return { calls: Number(r.calls) + Number(held.calls), rows: Number(r.rows) + Number(held.rows) };
+  getRequest(id: string): Promise<ActionRequest | undefined> {
+    return this.serial(() => this.tx.getRequest(id));
   }
 
-  /**
-   * Checks and reserves in one IMMEDIATE transaction: `decide` sees today's usage (reservations
-   * included) and returns how many rows to hold, or null to reserve nothing.
-   */
-  reserve(
-    key: { id: string; subject: string; agent?: string; tool: string; day: string; expiresAt: string },
-    decide: () => number | null,
-  ): boolean {
-    return this.tx(() => {
-      const rows = decide();
-      if (rows === null) return false;
-      this.db
-        .prepare("INSERT INTO quota_reservations (id, subject, agent, tool, day, rows, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(key.id, key.subject, key.agent ?? null, key.tool, key.day, rows, key.expiresAt);
-      return true;
+  listRequests(status?: RequestStatus): Promise<ActionRequest[]> {
+    return this.serial(() => {
+      const rows = (
+        status
+          ? this.db.prepare("SELECT * FROM requests WHERE status = ? ORDER BY created_at").all(status)
+          : this.db.prepare("SELECT * FROM requests ORDER BY created_at").all()
+      ) as Record<string, unknown>[];
+      return rows.map(rowToRequest);
     });
   }
 
-  refundedTotal(orderId: number): number {
-    return Number(
-      (this.db.prepare("SELECT coalesce(sum(amount), 0) AS s FROM refunds_issued WHERE order_id = ?").get(orderId) as { s: number }).s,
-    );
+  usageToday(subject: string, tool: string, day: string, agent?: string, now = new Date().toISOString()): Promise<Usage> {
+    return this.serial(() => this.tx.usageToday(subject, tool, day, agent, now));
   }
 
-  // ---- action requests ----------------------------------------------------
+  refundedTotal(orderId: number): Promise<number> {
+    return this.serial(() => this.tx.refundedTotal(orderId));
+  }
+}
 
-  insertRequest(r: ActionRequest) {
-    this.db
-      .prepare(
+function retryLocked(fn: () => void, waitMs = 10_000) {
+  const until = Date.now() + waitMs;
+  for (;;) {
+    try {
+      return fn();
+    } catch (e) {
+      if (!/locked|busy/i.test(String((e as Error).message)) || Date.now() > until) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 + Math.random() * 30);
+    }
+  }
+}
+
+function sqliteTx(db: DatabaseSync): Tx {
+  return {
+    // The IMMEDIATE transaction already holds the file's only write lock.
+    async lock() {},
+
+    async usageToday(subject, tool, day, agent, now) {
+      const byAgent = agent === undefined ? "" : " AND agent = ?";
+      const params = [subject, tool, day, ...(agent === undefined ? [] : [agent])];
+      const r = db
+        .prepare(`SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?${byAgent}`)
+        .get(...params) as { calls: number; rows: number };
+      const held = db
+        .prepare(`SELECT count(*) AS calls FROM quota_reservations WHERE subject = ? AND tool = ? AND day = ?${byAgent} AND expires_at > ?`)
+        .get(...params, now) as { calls: number };
+      return { calls: Number(r.calls) + Number(held.calls), rows: Number(r.rows) };
+    },
+
+    async reserve(r) {
+      db.prepare("INSERT INTO quota_reservations (id, subject, agent, tool, day, rows, expires_at) VALUES (?, ?, ?, ?, ?, 0, ?)").run(
+        r.id, r.subject, r.agent ?? null, r.tool, r.day, r.expiresAt,
+      );
+    },
+
+    async release(id) {
+      db.prepare("DELETE FROM quota_reservations WHERE id = ?").run(id);
+    },
+
+    async requestsToday(requester, action, day) {
+      const r = db
+        .prepare(
+          `SELECT count(*) AS n, coalesce(sum(CASE WHEN auto_approved = 1 THEN amount ELSE 0 END), 0) AS auto_total
+           FROM requests WHERE requester = ? AND action = ? AND substr(created_at, 1, 10) = ?`,
+        )
+        .get(requester, action, day) as { n: number; auto_total: number };
+      return { count: Number(r.n), autoApprovedTotal: Number(r.auto_total) };
+    },
+
+    async requestByKey(requester, key) {
+      const row = db.prepare("SELECT * FROM requests WHERE requester = ? AND idempotency_key = ?").get(requester, key) as
+        | Record<string, unknown>
+        | undefined;
+      return row ? rowToRequest(row) : undefined;
+    },
+
+    async getRequest(id) {
+      const row = db.prepare("SELECT * FROM requests WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+      return row ? rowToRequest(row) : undefined;
+    },
+
+    async insertRequest(r) {
+      db.prepare(
         `INSERT INTO requests (id, action, args, args_hash, requester, requester_role, created_at, expires_at, status, approved_by, auto_approved, decided_at, executed_at, amount, requester_agent, idempotency_key)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+      ).run(
         r.id, r.action, canonical(r.args), r.argsHash, r.requester, r.requesterRole, r.createdAt, r.expiresAt,
         r.status, r.approvedBy, r.autoApproved ? 1 : 0, r.decidedAt, r.executedAt, r.amount, r.requesterAgent,
         r.idempotencyKey ?? null,
       );
-  }
+    },
 
-  requestByKey(requester: string, key: string): ActionRequest | undefined {
-    const row = this.db.prepare("SELECT * FROM requests WHERE requester = ? AND idempotency_key = ?").get(requester, key) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? rowToRequest(row) : undefined;
-  }
+    async transition(id: string, from: RequestStatus, to: RequestStatus, fields: Fields) {
+      const sets = ["status = ?", ...Object.keys(fields).map((k) => `${k} = ?`)].join(", ");
+      const res = db.prepare(`UPDATE requests SET ${sets} WHERE id = ? AND status = ?`).run(to, ...Object.values(fields), id, from);
+      return Number(res.changes) === 1;
+    },
 
-  getRequest(id: string): ActionRequest | undefined {
-    const row = this.db.prepare("SELECT * FROM requests WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-    return row ? rowToRequest(row) : undefined;
-  }
+    async refundedTotal(orderId) {
+      return Number((db.prepare("SELECT coalesce(sum(amount), 0) AS s FROM refunds_issued WHERE order_id = ?").get(orderId) as { s: number }).s);
+    },
 
-  listRequests(status?: RequestStatus): ActionRequest[] {
-    const rows = (
-      status
-        ? this.db.prepare("SELECT * FROM requests WHERE status = ? ORDER BY created_at").all(status)
-        : this.db.prepare("SELECT * FROM requests ORDER BY created_at").all()
-    ) as Record<string, unknown>[];
-    return rows.map(rowToRequest);
-  }
-
-  /** Moves a request from `from` to `to`; returns false if it was no longer in `from` (lost race). */
-  transition(id: string, from: RequestStatus, to: RequestStatus, fields: Partial<Record<"approved_by" | "decided_at" | "executed_at", string>>): boolean {
-    const sets = ["status = ?", ...Object.keys(fields).map((k) => `${k} = ?`)].join(", ");
-    const res = this.db
-      .prepare(`UPDATE requests SET ${sets} WHERE id = ? AND status = ?`)
-      .run(to, ...Object.values(fields), id, from);
-    return Number(res.changes) === 1;
-  }
-
-  requestsToday(requester: string, action: string, day: string): { count: number; autoApprovedTotal: number } {
-    const r = this.db
-      .prepare(
-        `SELECT count(*) AS n, coalesce(sum(CASE WHEN auto_approved = 1 THEN amount ELSE 0 END), 0) AS auto_total
-         FROM requests WHERE requester = ? AND action = ? AND substr(created_at, 1, 10) = ?`,
-      )
-      .get(requester, action, day) as { n: number; auto_total: number };
-    return { count: Number(r.n), autoApprovedTotal: Number(r.auto_total) };
-  }
-
-  recordRefund(r: { requestId: string; orderId: number; amount: number; reason: string; issuedBy: string; approvedBy: string; issuedAt: string }) {
-    this.db
-      .prepare("INSERT INTO refunds_issued VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(r.requestId, r.orderId, r.amount, r.reason, r.issuedBy, r.approvedBy, r.issuedAt);
-  }
-
-}
-
-export function sha256(s: string): string {
-  return createHash("sha256").update(s).digest("hex");
-}
-
-/** JSON with sorted keys, so equal arguments always hash the same. */
-export function canonical(v: unknown): string {
-  return JSON.stringify(sortKeys(v));
-}
-
-function sortKeys(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(sortKeys);
-  if (v && typeof v === "object") {
-    return Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sortKeys((v as Record<string, unknown>)[k])]));
-  }
-  return v;
-}
-
-function auditBody(e: AuditInput & { seq: number }): string {
-  return canonical({
-    seq: e.seq, ts: e.ts, subject: e.subject, role: e.role, channel: e.channel, tool: e.tool,
-    args: e.args ?? null, decision: e.decision, reasons: e.reasons, rowCount: e.rowCount ?? null,
-    requestId: e.requestId ?? null, traceId: e.traceId ?? null,
-    // Only when present, so entries written before agents existed keep their hashes.
-    ...(e.agent !== undefined ? { agent: e.agent } : {}),
-    ...(e.clientId !== undefined ? { clientId: e.clientId } : {}),
-  });
-}
-
-function rowToEntry(r: Record<string, unknown>): AuditEntry {
-  return {
-    seq: Number(r.seq),
-    ts: String(r.ts),
-    subject: String(r.subject),
-    role: String(r.role),
-    channel: String(r.channel),
-    tool: String(r.tool),
-    args: JSON.parse(String(r.args)),
-    decision: String(r.decision),
-    reasons: JSON.parse(String(r.reasons)),
-    rowCount: r.row_count === null ? undefined : Number(r.row_count),
-    requestId: r.request_id === null ? undefined : String(r.request_id),
-    traceId: r.trace_id === null ? undefined : String(r.trace_id),
-    ...(r.agent == null ? {} : { agent: String(r.agent) }),
-    ...(r.client_id == null ? {} : { clientId: String(r.client_id) }),
-    prevHash: String(r.prev_hash),
-    hash: String(r.hash),
-  };
-}
-
-function rowToRequest(r: Record<string, unknown>): ActionRequest {
-  return {
-    id: String(r.id),
-    action: String(r.action),
-    args: JSON.parse(String(r.args)),
-    argsHash: String(r.args_hash),
-    requester: String(r.requester),
-    requesterRole: String(r.requester_role),
-    requesterAgent: r.requester_agent == null ? null : String(r.requester_agent),
-    createdAt: String(r.created_at),
-    expiresAt: String(r.expires_at),
-    status: String(r.status) as RequestStatus,
-    approvedBy: r.approved_by === null ? null : String(r.approved_by),
-    autoApproved: Number(r.auto_approved) === 1,
-    decidedAt: r.decided_at === null ? null : String(r.decided_at),
-    executedAt: r.executed_at === null ? null : String(r.executed_at),
-    amount: r.amount === null ? null : Number(r.amount),
-    idempotencyKey: r.idempotency_key == null ? null : String(r.idempotency_key),
+    async recordRefund(r) {
+      db.prepare("INSERT INTO refunds_issued VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+        r.requestId, r.orderId, r.amount, r.reason, r.issuedBy, r.approvedBy, r.issuedAt,
+      );
+    },
   };
 }

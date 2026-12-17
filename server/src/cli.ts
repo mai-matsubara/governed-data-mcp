@@ -9,6 +9,7 @@
  *   gdm reject  <request-id> --as <subj>
  *   gdm agent-client <agent> [--redirect-uri URI]   register an OAuth client for an agent (prints its secret once)
  *   gdm pg-setup                           load the data into Postgres and create the per-scope roles
+ *   gdm pg-state-setup                     create the login for state shared by several servers
  *   gdm audit verify                       recompute the hash chain
  *   gdm audit tail [-n 20]                 last audit entries
  */
@@ -21,6 +22,7 @@ import { addAgentClient, createAuthApp, LocalAuthProvider, loadAgentClients, loa
 import { loadPolicy } from "./policy.js";
 import { loadDirectory } from "./identity.js";
 import { setupPostgres } from "./pg.js";
+import { setupStateRole } from "./pgstate.js";
 import { existsSync, readFileSync } from "node:fs";
 import { lookupPrincipal, withAgent } from "./identity.js";
 import { createMcpServer } from "./mcp.js";
@@ -44,6 +46,8 @@ async function main(argv: string[]): Promise<number> {
       return agentClient(rest);
     case "pg-setup":
       return pgSetup();
+    case "pg-state-setup":
+      return pgStateSetup();
     default:
       process.stderr.write(usage());
       return cmd ? 2 : 0;
@@ -58,7 +62,7 @@ async function serveStdio(): Promise<number> {
   const server = createMcpServer(service, () => principal, principal);
   await server.connect(new StdioServerTransport());
   const via = principal.agent ? ` through agent ${principal.agent}` : "";
-  process.stderr.write(`governed-data-mcp: serving ${principal.subject} (${principal.role})${via} on stdio; state ${paths.state}\n`);
+  process.stderr.write(`governed-data-mcp: serving ${principal.subject} (${principal.role})${via} on stdio; state ${stateWhere()}\n`);
   const stop = async () => {
     await shutdownTelemetry();
     process.exit(0);
@@ -91,13 +95,13 @@ async function serveHttp(): Promise<number> {
   const oauthMetadata = createOAuthMetadata({ provider, issuerUrl: issuer });
   createResourceApp(service, { mcpUrl, issuer, oauthMetadata }).listen(mcpPort, host);
 
-  process.stderr.write(`governed-data-mcp: MCP ${mcpUrl}  (OAuth issuer ${issuer}, demo sign-in page; state ${paths.state})\n`);
+  process.stderr.write(`governed-data-mcp: MCP ${mcpUrl}  (OAuth issuer ${issuer}, demo sign-in page; state ${stateWhere()})\n`);
   return new Promise(() => {});
 }
 
 async function listApprovals(all: boolean): Promise<number> {
   const { service } = await openRuntime();
-  const rows = service.state.listRequests(all ? undefined : "pending");
+  const rows = await service.state.listRequests(all ? undefined : "pending");
   if (!rows.length) {
     console.log(all ? "no requests" : "no pending requests");
     return 0;
@@ -126,14 +130,14 @@ async function decide(cmd: "approve" | "reject", rest: string[]): Promise<number
 async function audit(rest: string[]): Promise<number> {
   const { service } = await openRuntime();
   if (rest[0] === "verify") {
-    const v = service.state.verify();
+    const v = await service.state.verify();
     console.log(v.ok ? `audit log intact: ${v.count} entries` : `audit log BROKEN at seq ${v.seq}: ${v.problem}`);
     return v.ok ? 0 : 1;
   }
   if (rest[0] === "tail") {
     const nIdx = rest.indexOf("-n");
     const n = nIdx >= 0 ? Number(rest[nIdx + 1]) : 20;
-    for (const e of service.state.entries().slice(-n)) {
+    for (const e of (await service.state.entries()).slice(-n)) {
       const extra = [e.rowCount !== undefined ? `rows=${e.rowCount}` : "", e.requestId ? `req=${e.requestId}` : ""].filter(Boolean).join(" ");
       console.log(`#${e.seq} ${e.ts} ${e.subject} (${e.role})${e.agent ? ` via ${e.agent}` : ""} ${e.channel}:${e.tool} -> ${e.decision} ${e.reasons.join(",")} ${extra}`.trimEnd());
     }
@@ -159,14 +163,26 @@ async function agentClient(rest: string[]): Promise<number> {
   return 0;
 }
 
-async function pgSetup(): Promise<number> {
+function readAdminUrl(): string {
   const adminFile = join(paths.keys, "pg-admin.json");
-  const adminUrl =
+  const url =
     process.env.GDM_PG_ADMIN_URL ?? (existsSync(adminFile) ? (JSON.parse(readFileSync(adminFile, "utf8")) as { admin_url: string }).admin_url : "");
-  if (!adminUrl) {
-    process.stderr.write(`set GDM_PG_ADMIN_URL (used only here, never by the server) or write ${adminFile}\n`);
-    return 2;
-  }
+  if (!url) process.stderr.write(`set GDM_PG_ADMIN_URL (used only here, never by the server) or write ${adminFile}\n`);
+  return url;
+}
+
+async function pgStateSetup(): Promise<number> {
+  const admin = readAdminUrl();
+  if (!admin) return 2;
+  const url = await setupStateRole(admin, join(paths.keys, "pg-state.json"));
+  console.log(`state login ${url}`);
+  console.log("Serve with GDM_STATE_STORE=postgres; every server pointed at this database shares requests, quotas and the audit log.");
+  return 0;
+}
+
+async function pgSetup(): Promise<number> {
+  const adminUrl = readAdminUrl();
+  if (!adminUrl) return 2;
   const policy = loadPolicy(paths.policy);
   const r = await setupPostgres(adminUrl, policy, loadDirectory(paths.principals, policy), paths.data, join(paths.keys, "pg-gateway.json"));
   console.log(`loaded ${Object.entries(r.rows).map(([t, n]) => `${t} ${n}`).join(", ")}`);
@@ -175,8 +191,12 @@ async function pgSetup(): Promise<number> {
   return 0;
 }
 
+function stateWhere(): string {
+  return process.env.GDM_STATE_STORE === "postgres" ? `Postgres schema ${process.env.GDM_STATE_SCHEMA ?? "gdm_state"}` : paths.state;
+}
+
 function usage(): string {
-  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | agent-client <agent> | audit verify | audit tail [-n N]\n`;
+  return `gdm serve | serve-http | approvals [--all] | approve <id> --as <subject> | reject <id> --as <subject> | agent-client <agent> | pg-setup | pg-state-setup | audit verify | audit tail [-n N]\n`;
 }
 
 main(process.argv.slice(2)).then(

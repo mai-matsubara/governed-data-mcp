@@ -274,12 +274,12 @@ describe("credentials stay out of results and logs", () => {
       await callJson(c, "query", { sql: "SELECT secret FROM nowhere" }),
     ];
     await c.close();
-    const haystack = JSON.stringify(outputs) + JSON.stringify(state.entries());
+    const haystack = JSON.stringify(outputs) + JSON.stringify((await state.entries()));
     for (const needle of [person, delegated, bot.client_secret, reporter.client_secret]) {
       expect(haystack).not.toContain(needle);
     }
-    const last = state.entries().filter((e) => e.agent === "support-bot").at(-1)!;
+    const last = (await state.entries()).filter((e) => e.agent === "support-bot").at(-1)!;
     expect(last.clientId).toBe(bot.client_id);
-    expect(state.verify().ok).toBe(true);
+    expect((await state.verify()).ok).toBe(true);
   });
 });

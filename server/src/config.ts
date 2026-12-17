@@ -5,6 +5,8 @@ import { loadDirectory, type Directory } from "./identity.js";
 import { loadPolicy } from "./policy.js";
 import { Service } from "./service.js";
 import { State } from "./state.js";
+import type { Store } from "./store.js";
+import { PostgresStore, readStateUrl } from "./pgstate.js";
 import { PostgresBackend, readGatewayUrl } from "./pg.js";
 
 /** Repository root, whether running from src/ (tsx) or dist/src/ (built). */
@@ -47,6 +49,17 @@ export async function openRuntime(): Promise<Runtime> {
     layers: { analyzer: !off.has("analyzer"), roleDatabase: !off.has("role_database") },
     backend,
   });
-  const state = new State(paths.state);
+  const state = openStore();
   return { service: new Service(engine, state), directory: loadDirectory(paths.principals, policy) };
+}
+
+/**
+ * Where requests, refunds, quotas and the audit log live. GDM_STATE_STORE=postgres shares them
+ * between servers (ADR 0011); the default is one SQLite file (GDM_STATE).
+ */
+export function openStore(): Store {
+  const kind = process.env.GDM_STATE_STORE ?? "sqlite";
+  if (kind === "sqlite") return new State(paths.state);
+  if (kind === "postgres") return new PostgresStore(readStateUrl(join(paths.keys, "pg-state.json")), process.env.GDM_STATE_SCHEMA ?? "gdm_state");
+  throw new Error(`GDM_STATE_STORE: unknown store ${kind}`);
 }
