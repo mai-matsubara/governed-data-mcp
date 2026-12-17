@@ -8,6 +8,7 @@
  *   gdm approve <request-id> --as <subj>   approve as a finance approver
  *   gdm reject  <request-id> --as <subj>
  *   gdm agent-client <agent> [--redirect-uri URI]   register an OAuth client for an agent (prints its secret once)
+ *   gdm pg-setup                           load the data into Postgres and create the per-scope roles
  *   gdm audit verify                       recompute the hash chain
  *   gdm audit tail [-n 20]                 last audit entries
  */
@@ -18,6 +19,9 @@ import { openRuntime, paths } from "./config.js";
 import { createResourceApp } from "./http.js";
 import { addAgentClient, createAuthApp, LocalAuthProvider, loadAgentClients, loadOrCreateKey } from "./oauth.js";
 import { loadPolicy } from "./policy.js";
+import { loadDirectory } from "./identity.js";
+import { setupPostgres } from "./pg.js";
+import { existsSync, readFileSync } from "node:fs";
 import { lookupPrincipal, withAgent } from "./identity.js";
 import { createMcpServer } from "./mcp.js";
 import { setupTelemetry, shutdownTelemetry } from "./telemetry.js";
@@ -38,6 +42,8 @@ async function main(argv: string[]): Promise<number> {
       return audit(rest);
     case "agent-client":
       return agentClient(rest);
+    case "pg-setup":
+      return pgSetup();
     default:
       process.stderr.write(usage());
       return cmd ? 2 : 0;
@@ -150,6 +156,22 @@ async function agentClient(rest: string[]): Promise<number> {
   console.log(`agent:         ${c.agent}\nclient_id:     ${c.client_id}\nclient_secret: ${c.client_secret}\n`);
   console.log("Shown once. Give it to the process that runs the agent (its environment or secret store), not to the model.");
   console.log("Restart `gdm serve-http` to load it.");
+  return 0;
+}
+
+async function pgSetup(): Promise<number> {
+  const adminFile = join(paths.keys, "pg-admin.json");
+  const adminUrl =
+    process.env.GDM_PG_ADMIN_URL ?? (existsSync(adminFile) ? (JSON.parse(readFileSync(adminFile, "utf8")) as { admin_url: string }).admin_url : "");
+  if (!adminUrl) {
+    process.stderr.write(`set GDM_PG_ADMIN_URL (used only here, never by the server) or write ${adminFile}\n`);
+    return 2;
+  }
+  const policy = loadPolicy(paths.policy);
+  const r = await setupPostgres(adminUrl, policy, loadDirectory(paths.principals, policy), paths.data, join(paths.keys, "pg-gateway.json"));
+  console.log(`loaded ${Object.entries(r.rows).map(([t, n]) => `${t} ${n}`).join(", ")}`);
+  console.log(`${r.scopes} scope roles (person role x agent x row filter), gateway ${r.gatewayUrl}`);
+  console.log("Serve with GDM_BACKEND=postgres. The server holds only the gateway login, which has no privileges of its own.");
   return 0;
 }
 

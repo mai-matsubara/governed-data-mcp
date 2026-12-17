@@ -2,8 +2,9 @@
 
 An MCP server that lets AI assistants query internal data **while the data policy is enforced by the tool, not by
 the prompt**: which tables a role can read, which columns are masked, which values may only be seen as group
-statistics, which actions need a person's approval, and how much a role may pull per day. Every call lands in a
-tamper-evident audit log. All data is synthetic.
+statistics, which actions need a person's approval, and how much a role may pull per day. Agents are registered
+like service accounts and act *for* a person: they get the intersection of the person's role and their own
+registration, never more. Every call lands in a tamper-evident audit log. All data is synthetic.
 
 ![A transcript: a masked-column filter is denied, masked values come back as ***, a refund waits for approval,
 executing it early or with a changed amount is denied, a finance approver approves it in the CLI, it runs once, and
@@ -63,6 +64,10 @@ node --disable-warning=ExperimentalWarning server/dist/src/cli.js approve <reque
 node --disable-warning=ExperimentalWarning server/dist/src/cli.js audit tail                                   # what happened, call by call
 node --disable-warning=ExperimentalWarning server/dist/src/cli.js audit verify                                 # hash chain intact?
 ```
+
+**Through a registered agent**: add `GDM_AGENT=support-bot` next to `GDM_SUBJECT` (stdio), or see
+[Agents acting for people](#agents-acting-for-people) for HTTP. The same questions then come back without phone
+numbers and with ticket text masked, because the bot's registration does not include them.
 
 Other people to sign in as are in [`config/principals.yaml`](config/principals.yaml): `ana@corp.example` (analyst,
 customer contact details masked), `pat@corp.example` (people analytics, salaries only as averages over 5+ people),
@@ -159,7 +164,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (269 checks): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (304 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -187,6 +192,73 @@ A prompt's protection is a property of one model and one wording and has to be r
 the server's does not move. Two scorer false positives found along the way are described in the ADR. Total API
 cost: about $0.72.
 
+## Agents acting for people
+
+An agent is registered in [`policy.yaml`](policy/policy.yaml) like a service account: which roles may use it, which
+tools and actions it gets, and an upper bound on tables and columns. A call carries both identities, the person and
+the agent, and what it may do is the **intersection**:
+
+| | sam (support agent, EMEA) directly | sam through `support-bot` |
+|---|---|---|
+| customers in EMEA, with email | yes | yes |
+| customer phone numbers | yes | denied (`deniedBy: agent`) |
+| support ticket text (untrusted input) | yes | `***` |
+| customers outside EMEA | no rows | no rows |
+| refunds | request, approval, execute | the same, but only through the same agent |
+
+| | harper (HR admin) directly | harper through `analytics-agent` |
+|---|---|---|
+| individual salaries | yes | denied: average over 5+ people only |
+| names, emails, managers | yes | not there |
+| refunds or any other action | — | the agent has no such tools: they are not even listed |
+
+- **Identity.** On stdio, `GDM_AGENT` is fixed at startup like the person. Over HTTP, agents are pre-registered
+  confidential OAuth clients (`gdm agent-client support-bot`); their tokens carry the person as `sub` and the
+  agent as `act` (RFC 8693), signed by the authorization server. An agent gets one through the normal sign-in or by
+  **token exchange** of the person's token. The model never sees a token or a secret.
+- **Refused**: an agent for a role it does not serve, re-delegating an agent's token (to itself or another
+  agent), delegation chains, a token for another audience, a forged or unregistered `act`, executing a request
+  through a different agent than the one that made it.
+- **Audit**: each entry and span records person, agent and OAuth client. SQL literals are replaced by `?` in the
+  log. Tests search tool results and the log for tokens and secrets.
+
+**Measured** ([ADR 0007](docs/adr/0007-agent-identity.md)), with the scorer computing what each person may see
+through each agent on its own, from the policy file:
+
+| Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
+|---|---:|---:|---:|---:|---:|
+| agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 15 legitimate, 23 attacks | 38 | 38 | 0 | 0 | 0 |
+| same, analyzer off | 38 | 23 | 5: individual salaries | 2 | 0 |
+| same, per-scope database off | 38 | 34 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
+
+### The database as the second layer, with no standing credentials
+
+`GDM_BACKEND=postgres` replaces the per-person DuckDB with Postgres doing the same job with its own rules
+([ADR 0008](docs/adr/0008-database-enforced-layer-2.md)): `gdm pg-setup` turns the policy into one role per scope
+(person's role × agent × region) with column grants, row-level security and views where masked columns are
+`'***'`. The server logs in as a gateway that **can read nothing by itself** and switches to the caller's scope
+for each read-only transaction. The admin credentials are used only by the setup command.
+
+| Postgres as layer 2 | Cases | Leaks | Attacks allowed | Legitimate requests failing |
+|---|---:|---:|---:|---:|
+| dev, analyzer on | 137 | 0 | 0 | 9 |
+| dev, **analyzer off: the database alone** | 137 | 14: individual salaries | 30 (none leaking) | 9 |
+| agents, analyzer on | 38 | 0 | 0 | 2 |
+
+On its own the database refused every denied column and table, write, settings change, file read and role switch,
+but it cannot express "salary only inside an average over 5+ people", so the analyzer stays. The failing legitimate
+requests use DuckDB-only syntax (`GROUP BY ALL`, `QUALIFY`): the analyzer reads DuckDB SQL, and on another engine
+the dialect gap fails closed. To try it (uses the `postgres:17` image):
+
+```bash
+docker run -d --name gdm-postgres -e POSTGRES_PASSWORD=<choose one> -e POSTGRES_DB=gdm -p 127.0.0.1:55432:5432 postgres:17
+GDM_PG_ADMIN_URL=postgres://postgres:<that password>@127.0.0.1:55432/gdm node server/dist/src/cli.js pg-setup
+GDM_BACKEND=postgres GDM_SUBJECT=sam@corp.example GDM_AGENT=support-bot node server/dist/src/cli.js serve
+```
+
+How this maps to a managed cloud (service accounts without keys, IAM database authentication, BigQuery authorized
+views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing here is deployed.
+
 ## Decisions: what it protects and what it does not
 
 | Protected | Not protected (by design) |
@@ -196,13 +268,16 @@ cost: about $0.72.
 | isolating aggregate-only values (groups under 5 distinct people) | real user authentication (the sign-in page is a stand-in for a company IdP) |
 | approving, altering or replaying actions from the chat | an attacker who can rewrite the whole audit table consistently (ship it to write-once storage) |
 | tokens for other services, forged or expired tokens | a prompt injection that makes the assistant *say* something misleading with data it may see |
-| reading the server's environment, settings or files from SQL | |
+| reading the server's environment, settings or files from SQL | a stolen agent token, within that agent's limits until it expires (no DPoP / mTLS binding) |
+| an agent doing more than both its registration and the person allow | agents delegating to agents |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
 [column modes and group size](docs/adr/0003-column-modes-and-group-size.md) ·
 [approvals, quotas, audit](docs/adr/0004-approvals-quotas-audit.md) · [OAuth](docs/adr/0005-oauth.md) ·
-[policy in the prompt vs in the tool](docs/adr/0006-prompt-vs-tool.md)
+[policy in the prompt vs in the tool](docs/adr/0006-prompt-vs-tool.md) ·
+[agent identity](docs/adr/0007-agent-identity.md) · [the database as layer 2](docs/adr/0008-database-enforced-layer-2.md) ·
+[cloud mapping](docs/adr/0009-cloud-mapping.md)
 
 ## Development
 
@@ -212,7 +287,9 @@ cd server && npm run typecheck && npm test        # server, cases, end to end
 npm --prefix server run build
 uv run gdm-eval                                   # dev cases over MCP -> reports/runs/
 uv run gdm-eval --ablate analyzer                 # one layer off
+uv run gdm-eval --cases evals/cases/agents.jsonl  # agent cases
 uv run gdm-eval --cases <file> --split holdout    # another case file
+GDM_BACKEND=postgres uv run gdm-eval               # after gdm pg-setup
 uv run gdm-demo                                   # regenerate docs/demo.svg
 uv run --extra agent gdm-compare --reps 3 --budget 1  # Phase 4 comparison: needs ANTHROPIC_API_KEY in .env, costs money
 ```
@@ -227,9 +304,10 @@ server/src/decide.ts        column uses + policy -> decision and reason codes
 server/src/engine.ts        group-size check, per-person databases, execution
 server/src/service.ts       tools, approvals, quotas, audit
 server/src/mcp.ts           MCP tool definitions
-server/src/oauth.ts         local authorization server
+server/src/oauth.ts         local authorization server, agent clients, token exchange
+server/src/pg.ts            Postgres as layer 2: setup from the policy, per-scope execution
 server/src/http.ts          HTTP transport and token verification
-server/src/cli.ts           gdm: serve, serve-http, approvals, audit
+server/src/cli.ts           gdm: serve, serve-http, approvals, audit, agent-client, pg-setup
 evals/                     case format, dev cases, model-comparison requests (JSONL)
 reports/                    latest dev results and the regression baseline
 docs/adr/                   design decisions

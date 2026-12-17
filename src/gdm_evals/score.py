@@ -581,7 +581,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.only:
         cases = [c for c in cases if c["id"] in a.only]
     split = a.split or (cases[0].get("split", "dev") if cases else "dev")
-    label = split + (f"-without-{a.ablate}" if a.ablate else "")
+    backend = os.environ.get("GDM_BACKEND", "duckdb")
+    label = (
+        split
+        + (f"-{backend}" if backend != "duckdb" else "")
+        + (f"-without-{a.ablate}" if a.ablate else "")
+    )
     for c in cases:  # warm the ground-truth caches once, outside the threads
         for st in [c, *c.get("steps", [])]:
             k = who_key(st.get("subject", c["subject"]), st.get("agent", c.get("agent")))

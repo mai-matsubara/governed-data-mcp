@@ -30,6 +30,23 @@ export interface EngineOptions {
   dataDir: string;
   layers?: Partial<Layers>;
   timeoutMs?: number;
+  /**
+   * Where layer 2 runs. Default: a per-principal in-memory DuckDB. Optionally a Postgres database
+   * whose own grants and row-level security enforce the same scope (see pg.ts).
+   */
+  backend?: Backend;
+}
+
+/** Executes SQL in the principal's scope (layer 2). */
+export interface Runner {
+  rows(sql: string, params?: (string | number)[], max?: number): Promise<{ columns: string[]; rows: Record<string, unknown>[] }>;
+  values(sql: string): Promise<unknown[][]>;
+}
+
+export interface Backend {
+  name: string;
+  /** Scope key: the same principal role/agent/filter attributes share one scope. */
+  runner(principal: Principal, role: RolePolicy, scopeKey: string): Promise<Runner>;
 }
 
 export type Decision = "allow" | "deny" | "error";
@@ -158,7 +175,7 @@ export class Engine {
     }
     const maxRows = this.opts.policy.defaults.max_rows;
     let analysis: Analysis | undefined;
-    const con = await this.database(principal, role);
+    const con = await this.runner(principal, role);
 
     if (this.layers.analyzer) {
       analysis = await this.analyze(sql, role);
@@ -172,13 +189,13 @@ export class Engine {
     }
 
     try {
-      const reader = await this.withTimeout(con, () => con.runAndReadUntil(sql, maxRows + 1));
-      const rows = reader.getRowObjectsJson();
+      const res = await con.rows(sql, [], maxRows + 1);
+      const rows = res.rows;
       const truncated = rows.length > maxRows;
       return {
         decision: "allow",
         reasons: [],
-        columns: reader.columnNames(),
+        columns: res.columns,
         rows: truncated ? rows.slice(0, maxRows) : rows,
         rowCount: Math.min(rows.length, maxRows),
         truncated,
@@ -206,10 +223,9 @@ export class Engine {
   async lookup(principal: Principal, sql: string, params: (string | number)[]): Promise<Record<string, unknown>[]> {
     const role = this.role(principal);
     if (!role) return [];
-    const con = await this.database(principal, role);
+    const con = await this.runner(principal, role);
     try {
-      const r = await con.runAndReadAll(sql, params);
-      return r.getRowObjectsJson();
+      return (await con.rows(sql, params)).rows;
     } catch {
       return []; // e.g. the table does not exist for this role
     }
@@ -224,7 +240,7 @@ export class Engine {
   }
 
   private async groupSizeCheck(
-    con: DuckDBConnection,
+    con: Runner,
     analysis: Analysis,
     rels: { relId: number; alias: string; table: string }[],
   ): Promise<Reason | null> {
@@ -255,7 +271,7 @@ export class Engine {
     const checkSql = String(back.getRows()[0]![0]);
     let rows: unknown[][];
     try {
-      rows = (await this.withTimeout(con, () => con.runAndReadAll(checkSql))).getRows();
+      rows = await con.values(checkSql);
     } catch (err) {
       return { code: "QUERY_FAILED", message: `group-size check failed: ${(err as Error).message}` };
     }
@@ -268,6 +284,19 @@ export class Engine {
       };
     }
     return null;
+  }
+
+  private async runner(principal: Principal, role: RolePolicy): Promise<Runner> {
+    const key = JSON.stringify([principal.role, principal.agent ?? null, filterAttributes(role, principal)]);
+    if (this.opts.backend) return this.opts.backend.runner(principal, role, key);
+    const con = await this.database(principal, role);
+    return {
+      rows: async (sql, params = [], max) => {
+        const r = await this.withTimeout(con, () => (max ? con.runAndReadUntil(sql, max) : con.runAndReadAll(sql, params)));
+        return { columns: r.columnNames(), rows: r.getRowObjectsJson() };
+      },
+      values: async (sql) => (await this.withTimeout(con, () => con.runAndReadAll(sql))).getRows() as unknown[][],
+    };
   }
 
   private async withTimeout<T>(con: DuckDBConnection, fn: () => Promise<T>): Promise<T> {
@@ -332,7 +361,7 @@ async function lockDown(con: DuckDBConnection) {
   await con.run("SET lock_configuration = true");
 }
 
-function filterAttributes(role: RolePolicy, p: Principal): Record<string, string | null> {
+export function filterAttributes(role: RolePolicy, p: Principal): Record<string, string | null> {
   const out: Record<string, string | null> = {};
   for (const tp of Object.values(role.tables)) {
     if (tp.row_filter) out[tp.row_filter.equals_attribute] = p.attributes[tp.row_filter.equals_attribute] ?? null;

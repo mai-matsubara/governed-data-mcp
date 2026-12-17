@@ -5,6 +5,7 @@ import { loadDirectory, type Directory } from "./identity.js";
 import { loadPolicy } from "./policy.js";
 import { Service } from "./service.js";
 import { State } from "./state.js";
+import { PostgresBackend, readGatewayUrl } from "./pg.js";
 
 /** Repository root, whether running from src/ (tsx) or dist/src/ (built). */
 function findRoot(): string {
@@ -33,10 +34,18 @@ export async function openRuntime(): Promise<Runtime> {
   const off = new Set((process.env.GDM_ABLATE ?? "").split(",").filter(Boolean));
   for (const x of off) if (!["analyzer", "role_database"].includes(x)) throw new Error(`GDM_ABLATE: unknown layer ${x}`);
   if (off.size) process.stderr.write(`governed-data-mcp: WARNING layer(s) off for evaluation: ${[...off].join(", ")}\n`);
+  // GDM_BACKEND=postgres: layer 2 is the database's own grants and row-level security (pg.ts).
+  const backendName = process.env.GDM_BACKEND ?? "duckdb";
+  if (!["duckdb", "postgres"].includes(backendName)) throw new Error(`GDM_BACKEND: unknown backend ${backendName}`);
+  if (backendName === "postgres" && off.has("role_database")) {
+    throw new Error("GDM_ABLATE=role_database applies to the DuckDB backend only");
+  }
+  const backend = backendName === "postgres" ? new PostgresBackend(readGatewayUrl(join(paths.keys, "pg-gateway.json"))) : undefined;
   const engine = await Engine.create({
     policy,
     dataDir: paths.data,
     layers: { analyzer: !off.has("analyzer"), roleDatabase: !off.has("role_database") },
+    backend,
   });
   const state = new State(paths.state);
   return { service: new Service(engine, state), directory: loadDirectory(paths.principals, policy) };

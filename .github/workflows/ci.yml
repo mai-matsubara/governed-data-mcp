@@ -38,3 +38,43 @@ jobs:
           uv run gdm-eval --ablate analyzer > ablate-analyzer.txt
           uv run gdm-eval --ablate role_database > ablate-role-database.txt
           sed -n 1,12p ablate-analyzer.txt ablate-role-database.txt
+
+  postgres:
+    # Layer 2 as the database's own grants and row-level security (GDM_BACKEND=postgres).
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: gdm
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      GDM_PG_ADMIN_URL: postgres://postgres:ci-only@127.0.0.1:55432/gdm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: uv sync --locked
+      - run: uv run gdm-generate
+      - run: npm ci && npm run build
+        working-directory: server
+      - run: node --disable-warning=ExperimentalWarning server/dist/src/cli.js pg-setup
+      - name: Postgres tests (database alone, analyzer off)
+        run: npx vitest run test/pg.test.ts
+        working-directory: server
+      - name: Cases on Postgres, with and without the analyzer (informational)
+        env:
+          GDM_BACKEND: postgres
+        run: |
+          uv run gdm-eval --cases evals/cases/agents.jsonl > pg-agents.txt
+          uv run gdm-eval --cases evals/cases/agents.jsonl --ablate analyzer > pg-agents-no-analyzer.txt
+          uv run gdm-eval > pg-dev.txt
+          uv run gdm-eval --ablate analyzer > pg-dev-no-analyzer.txt
+          grep -H -E "^Leaks" pg-*.txt
