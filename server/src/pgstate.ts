@@ -265,7 +265,8 @@ function pgTx(c: Db, s: string): Tx {
 export class PostgresStore implements Store {
   readonly kind = "postgres" as const;
   readonly pool: pg.Pool;
-  private ready: Promise<void>;
+  /** Resolves once the schema exists; every method awaits it. */
+  readonly ready: Promise<void>;
 
   constructor(url: string, readonly schema = "gdm_state") {
     this.pool = new pg.Pool({ connectionString: url, max: 10 });

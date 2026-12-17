@@ -6,7 +6,7 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PostgresStore, readStateUrl } from "../src/pgstate.js";
 import type { LockKey } from "../src/store.js";
-import { dispose, makeStore, pgStateAvailable, STATE_FILE } from "./stores.js";
+import { breakAudit, dispose, makeStore, openReservations, pgStateAvailable, STATE_FILE } from "./stores.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -104,5 +104,12 @@ describe.skipIf(!pgStateAvailable)("Postgres state store", () => {
 
   it("the state login reads none of the data tables", async () => {
     await expect(store.pool.query("SELECT count(*) FROM public.customers")).rejects.toThrow(/permission denied/);
+  });
+
+  it("test helpers that query the schema directly wait until the store has made it", async () => {
+    // Called right after the constructor, before any store call: the schema is still being made.
+    const restore = await breakAudit(store);
+    await restore();
+    expect(await openReservations(store)).toBe(0);
   });
 });

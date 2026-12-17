@@ -17,7 +17,7 @@ export function makeStore(kind: "sqlite" | "postgres", schema = `gdm_t_${randomB
 }
 
 export async function dispose(store: Store) {
-  if (store instanceof PostgresStore) await store.write(async () => {}).catch(() => {});
+  if (store instanceof PostgresStore) await store.ready.catch(() => {});
   if (store instanceof PostgresStore) await store.pool.query(`DROP SCHEMA IF EXISTS "${store.schema}" CASCADE`);
   await store.close();
 }
@@ -29,6 +29,7 @@ export async function breakAudit(store: Store): Promise<() => Promise<void>> {
     return async () => store.db.exec("DROP TRIGGER audit_full");
   }
   const pg = store as PostgresStore;
+  await pg.ready; // the schema is made asynchronously by the constructor
   const S = `"${pg.schema}"`;
   await pg.pool.query(`CREATE FUNCTION ${S}.audit_full() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'disk full'; END $$`);
   await pg.pool.query(`CREATE TRIGGER audit_full BEFORE INSERT ON ${S}.audit FOR EACH ROW EXECUTE FUNCTION ${S}.audit_full()`);
@@ -41,5 +42,6 @@ export async function breakAudit(store: Store): Promise<() => Promise<void>> {
 export async function openReservations(store: Store): Promise<number> {
   if (store instanceof State) return Number((store.db.prepare("SELECT count(*) AS n FROM quota_reservations").get() as { n: number }).n);
   const pg = store as PostgresStore;
+  await pg.ready;
   return Number((await pg.pool.query(`SELECT count(*) AS n FROM "${pg.schema}".quota_reservations`)).rows[0].n);
 }
