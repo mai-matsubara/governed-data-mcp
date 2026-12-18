@@ -12,7 +12,7 @@ the audit log verifies](docs/demo.svg)
 
 <sub>Real output of `uv run gdm-demo`: MCP tool calls from two people and the approvals CLI, against the running server.</sub>
 
-**[Slides: the design and the measured results in ten pages](https://mai-matsubara.github.io/slides/governed-data-mcp/)**
+**[Slides: the design and the measured results in eleven pages](https://mai-matsubara.github.io/slides/governed-data-mcp/)**
 
 ## Try it in five minutes
 
