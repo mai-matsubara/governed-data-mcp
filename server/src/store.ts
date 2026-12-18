@@ -157,6 +157,8 @@ export interface Store {
   /** Puts a dead payment back in the queue, after someone looked at it. */
   requeuePayment(requestId: string, now: string): Promise<boolean>;
   payments(): Promise<Payment[]>;
+  /** The outbox row of one request, if it has one. */
+  payment(requestId: string): Promise<Payment | null>;
   close(): Promise<void>;
 }
 

@@ -269,6 +269,13 @@ export class State implements Store {
     });
   }
 
+  payment(requestId: string): Promise<Payment | null> {
+    return this.serial(() => {
+      const r = this.db.prepare("SELECT * FROM payment_outbox WHERE request_id = ?").get(requestId) as Record<string, unknown> | undefined;
+      return r ? rowToPayment(r) : null;
+    });
+  }
+
   payments(): Promise<Payment[]> {
     return this.serial(() => (this.db.prepare("SELECT * FROM payment_outbox ORDER BY created_at, request_id").all() as Record<string, unknown>[]).map(rowToPayment));
   }

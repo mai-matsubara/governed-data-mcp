@@ -69,6 +69,30 @@ describe.each(storeKinds)("%s outbox", (kind) => {
     expect((await store.payments()).map((p) => [p.requestId, p.status, p.amount])).toEqual([[id, "pending", 60]]);
   });
 
+  it("action_status tells where the money is: queued, then sent or dead", async () => {
+    store = makeStore(kind);
+    const svc = new Service(await makeEngine(), store, { now: () => new Date("2026-12-01T10:00:00Z") });
+    const [a, b] = await executedRefunds(store, 2);
+    const status = async (id: string) => (await svc.actionStatus(sam, id)).request as Record<string, unknown>;
+    expect(await status(a!)).toMatchObject({ status: "executed", payment: "queued" });
+    // A request not yet executed has no payment.
+    const o = (await svc.engine.lookup(sam, "SELECT order_id FROM orders WHERE status = 'completed' AND amount >= 100 ORDER BY order_id DESC LIMIT 1", []))[0]!;
+    const pending = await svc.requestAction(sam, "issue_refund", { order_id: Number(o.order_id), amount: 60, reason: "x" });
+    expect(await status(String(pending.requestId))).toMatchObject({ status: "pending" });
+    expect(await status(String(pending.requestId))).not.toHaveProperty("payment");
+
+    provider = await startFakeProvider();
+    await workOnce({ store, providerUrl: provider.url, batch: 1 });
+    const sent = (await store.payments()).find((p) => p.status === "sent")!.requestId;
+    const other = sent === a ? b! : a!;
+    expect(await status(sent)).toMatchObject({ payment: "sent", paymentSentAt: expect.any(String) });
+    await provider.close();
+    provider = await startFakeProvider({ failBefore: 1 });
+    await runWorker({ store, providerUrl: provider.url, untilIdle: true, maxAttempts: 1, pollMs: 10 });
+    expect(await status(other)).toMatchObject({ payment: "dead" });
+    expect(await status(other)).not.toHaveProperty("paymentError");
+  });
+
   it("a payment the provider keeps failing goes dead, is not at the provider, and can be requeued", async () => {
     store = makeStore(kind);
     const [id] = await executedRefunds(store, 1);

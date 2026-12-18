@@ -93,7 +93,10 @@ export function createMcpServer(service: Service, principalOf: PrincipalOf, prin
     "action_status",
     {
       title: "Check a request",
-      description: "Status of one of your requests: pending, approved, rejected, executed or expired.",
+      description:
+        "Status of one of your requests: pending, approved, rejected, executed or expired. For an executed refund, " +
+        "also where the money is: queued (recorded, not yet accepted by the payment provider), sent (accepted by " +
+        "the provider) or dead (sending failed; a person has to look at it).",
       inputSchema: { request_id: z.string() },
       annotations: READ,
     },

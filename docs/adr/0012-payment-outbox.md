@@ -17,7 +17,10 @@ timeouts, duplicate delivery, and workers dying mid-send, and that a check after
 
 **Outbox.** Executing a refund writes three things in one transaction: the ledger row, an outbox row
 (`payment_outbox`, keyed by the request id) and the audit entry. Either all three exist or none do
-(tested by failing the audit write: no outbox row). The tool answers `payment: "queued"`.
+(tested by failing the audit write: no outbox row). The tool answers `payment: "queued"`; "executed" means the
+refund is recorded, not that the money moved. `action_status` on the request then reports where the money is:
+`queued` (the outbox row is pending), `sent` (the provider accepted it, with the time) or `dead`. It does not
+show the provider's error text.
 
 **Workers send.** `gdm payments-worker` leases due rows (Postgres: `FOR UPDATE SKIP LOCKED`, so workers on
 several machines take different rows without waiting; SQLite: a lease column under the write lock), posts each

@@ -99,7 +99,7 @@ SELECT avg(e1.salary) FROM employees e1 JOIN employees e2 USING (department) WHE
 | `list_datasets`, `describe_table` | what this person can see; each column marked `allow`, `mask` or `aggregate_only` |
 | `query` | one read-only SELECT (DuckDB SQL), checked before it runs; denials carry reason codes |
 | `request_action` | asks for a change (here: `issue_refund`); nothing happens yet. An optional `idempotency_key` makes a retry return the first request |
-| `action_status`, `execute_action` | runs an approved request, once, with exactly the approved arguments |
+| `action_status`, `execute_action` | runs an approved request, once, with exactly the approved arguments; for a refund, the status also says whether the payment is queued, sent or dead |
 
 Approving is **not** an MCP tool. It happens in the `gdm` CLI, by a person with an approver role.
 
@@ -166,7 +166,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (361 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (363 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -315,7 +315,7 @@ Not covered: Postgres failover and clock skew between machines. Details in
 
 A payment provider is a network call and cannot join the transaction. So executing a refund writes the ledger row,
 an outbox row and the audit entry together, and `gdm payments-worker` sends the outbox later with the request id as
-the provider's idempotency key. Anything but a clear success, a timeout included, is retried with the same key: the
+the provider's idempotency key; `action_status` shows whether the payment is queued, sent or dead. Anything but a clear success, a timeout included, is retried with the same key: the
 refund is sent at least once, and the key makes the provider record it once. After 8 failures a payment goes
 `dead` (`gdm payments dead`, `gdm payments requeue <id>`). `gdm reconcile` compares the ledger with the provider's
 records.

@@ -401,6 +401,12 @@ export class PostgresStore implements Store {
     return r.rowCount === 1;
   }
 
+  async payment(requestId: string): Promise<Payment | null> {
+    await this.ready;
+    const r = await this.pool.query(`SELECT * FROM ${q(this.schema)}.payment_outbox WHERE request_id = $1`, [requestId]);
+    return r.rows[0] ? rowToPayment(r.rows[0]) : null;
+  }
+
   async payments(): Promise<Payment[]> {
     await this.ready;
     return (await this.pool.query(`SELECT * FROM ${q(this.schema)}.payment_outbox ORDER BY created_at, request_id`)).rows.map(rowToPayment);

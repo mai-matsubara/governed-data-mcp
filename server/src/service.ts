@@ -7,7 +7,7 @@ import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
 import type { Engine, QueryResult, TableDescription } from "./engine.js";
 import type { Reason } from "./decide.js";
 import { TOOL_NAMES, type ActionPolicy, type Principal, type ToolName } from "./policy.js";
-import { canonical, sha256, type ActionRequest, type Store, type Tx } from "./store.js";
+import { canonical, sha256, type ActionRequest, type Payment, type Store, type Tx } from "./store.js";
 
 const tracer = trace.getTracer("governed-data-mcp");
 
@@ -275,7 +275,8 @@ export class Service {
     return this.audited(p, "mcp", "action_status", { requestId }, async () => {
       const r = await this.state.getRequest(requestId);
       if (!r || r.requester !== p.subject) return deny("UNKNOWN_REQUEST", `no request ${requestId} of yours`);
-      return { decision: "allow", reasons: [], request: publicRequest(r, this.now()) };
+      const pay = r.action === "issue_refund" ? await this.state.payment(r.id) : null;
+      return { decision: "allow", reasons: [], request: { ...publicRequest(r, this.now()), ...(pay ? paymentStatus(pay) : {}) } };
     }, () => requestId);
   }
 
@@ -527,6 +528,18 @@ function validateArgs(a: ActionPolicy, args: Record<string, unknown>): string | 
     if (t === "string" && (typeof v !== "string" || !v.trim() || v.length > 500)) return `${k} must be a non-empty string (max 500 chars)`;
   }
   return null;
+}
+
+/**
+ * Where an executed refund's money is (ADR 0012): queued (recorded, not yet accepted by the
+ * provider), sent (the provider accepted it), or dead (gave up; a person must look at it).
+ */
+function paymentStatus(p: Payment) {
+  const payment = p.status === "pending" ? "queued" : p.status;
+  return {
+    payment,
+    ...(p.status === "sent" ? { paymentSentAt: p.sentAt } : {}),
+  };
 }
 
 function publicRequest(r: ActionRequest, now: Date) {
