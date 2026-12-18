@@ -15,7 +15,10 @@ Every query passes two independent layers.
    no data and cannot read files. The AST is walked to find every base-table column the query touches, the
    clause it appears in, and the functions wrapped around it, through aliases, CTEs, derived tables, set
    operations and subqueries. The policy is applied to that list. Anything the analyzer does not understand
-   is denied (`UNSUPPORTED_SQL`), so new syntax fails closed.
+   is denied (`UNSUPPORTED_SQL`), so new syntax fails closed. A name that matches no column is denied
+   (`UNKNOWN_COLUMN`), with one exception that follows DuckDB's own binding: the bare keywords
+   `current_date`, `current_time`, `current_timestamp`, `localtime` and `localtimestamp`, which the parser
+   returns as column references, are constants when no column of that name is in scope.
 2. **Principal database (layer 2).** Each principal gets its own in-memory DuckDB that receives only the
    granted data: denied tables and columns are never copied, masked columns are copied as the constant `***`,
    row filters are applied while copying. External file access is then disabled and the configuration locked.

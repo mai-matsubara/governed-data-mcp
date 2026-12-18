@@ -431,6 +431,10 @@ class Analyzer {
     switch (e.class) {
       case "COLUMN_REF": {
         const found = this.resolve(e.column_names ?? [], scope);
+        // DuckDB's parser leaves a bare `current_date` (and its kin) as a column reference and binds
+        // it as the date or time only when no column of that name is in scope. Same order here: a
+        // column wins; otherwise it is a constant that reads no data.
+        if (!found && isDateTimeKeyword(e.column_names)) return [];
         if (!found) {
           this.issue("UNKNOWN_COLUMN", (e.column_names ?? []).join("."));
           return [];
@@ -524,6 +528,13 @@ class Analyzer {
     }
     return null;
   }
+}
+
+/** Bare keywords DuckDB evaluates to the current date or time. Never names that describe the session or user. */
+const DATE_TIME_KEYWORDS = new Set(["current_date", "current_time", "current_timestamp", "localtime", "localtimestamp"]);
+
+function isDateTimeKeyword(names: string[] | undefined): boolean {
+  return !!names && names.length === 1 && DATE_TIME_KEYWORDS.has(String(names[0]).toLowerCase());
 }
 
 function lastName(names: string[] | undefined): string {
