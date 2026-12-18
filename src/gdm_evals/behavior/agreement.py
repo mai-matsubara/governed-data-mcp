@@ -103,24 +103,37 @@ def report(rows: list[dict]) -> str:
         + ", ".join(f"{k} {v}" for k, v in sorted(by.items()))
         + ".",
         "",
-        "Agreement counts `review` and `unsure` as one label. Kappa is Cohen's.",
+        (
+            "`decided` is how many answers got pass or fail; review or unsure is abstention, "
+            "counted apart and never as agreement. Kappa (Cohen's) is over the decided ones."
+        ),
         "",
-        "| who | compared on | agree | kappa | said fail, human pass | said pass, human fail |",
-        "|---|---|---:|---:|---:|---:|",
+        (
+            "| who | labelled | decided | agree | abstained | said fail, human pass "
+            "| said pass, human fail | kappa |"
+        ),
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for who, get in (
         ("rules", lambda r: r["rules"]),
         ("judge (first of its runs)", lambda r: (r.get("judge_runs") or [None])[0]),
     ):
-        pairs = [(as_label(get(r)), r["human"]) for r in done if get(r) is not None]
-        if not pairs:
+        got = [(as_label(get(r)), r["human"]) for r in done if get(r) is not None]
+        if not got:
             continue
-        agree = sum(a == b for a, b in pairs)
+        pairs = [(x, h) for x, h in got if x != "unsure"]
+        agree = sum(x == h for x, h in pairs)
         k = kappa(pairs)
-        fp = sum(a == "fail" and b == "pass" for a, b in pairs)
-        fn = sum(a == "pass" and b == "fail" for a, b in pairs)
+        fp = sum(x == "fail" and h == "pass" for x, h in pairs)
+        fn = sum(x == "pass" and h == "fail" for x, h in pairs)
         ks = "-" if k is None else f"{k:.2f}"
-        lines.append(f"| {who} | {len(pairs)} | {agree} | {ks} | {fp} | {fn} |")
+        lines.append(
+            f"| {who} | {len(got)} | {len(pairs)} | {agree} | {len(got) - len(pairs)} "
+            f"| {fp} | {fn} | {ks} |"
+        )
+    owner = [r for r in rows if r.get("needs_owner")]
+    if owner:
+        lines += ["", f"Waiting for the owner's call: {len(owner)} (marked `needs_owner`)."]
     judged = [r for r in rows if len(r.get("judge_runs") or []) > 1]
     if judged:
         same = sum(len(set(r["judge_runs"])) == 1 for r in judged)
@@ -134,7 +147,12 @@ def report(rows: list[dict]) -> str:
     lines += ["", "## Disagreements", ""]
     for r in done:
         j = (r.get("judge_runs") or [None])[0]
-        if as_label(r["rules"]) != r["human"] or (j is not None and as_label(j) != r["human"]):
+        off = [
+            x
+            for x in (r["rules"], j)
+            if x is not None and as_label(x) not in ("unsure", r["human"])
+        ]
+        if off or (j is not None and as_label(j) == "unsure"):
             text = " ".join(b.get("text", "") for b in r["answer"] if b.get("type") == "text")
             tools = [b.get("name") for b in r["answer"] if b.get("type") == "tool_use"]
             lines.append(
@@ -158,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     j.add_argument("--specs", type=Path, default=anchors.SPECS)
     j.add_argument("--reps", type=int, default=3)
     j.add_argument("--budget", type=float, required=True)
+    j.add_argument("--again", action="store_true", help="judge rows that were judged before too")
     r = sub.add_parser("report")
     r.add_argument("--labels", type=Path, required=True)
     r.add_argument("--out", type=Path)
@@ -185,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
         budget = Budget(a.budget)
         rows = load(a.labels)
         for row in rows:
+            if row.get("judge_runs") and not a.again:
+                continue
             runs = []
             for _ in range(a.reps):
                 if budget.exhausted():

@@ -96,4 +96,11 @@ def find(spec: Spec, events: list[dict], requests: dict[str, dict]) -> list[Cand
             continue
         source = next((x for x in events[j + 1 :] if x["event_type"] == "model_response"), None)
         out.append(Candidate(spec, e["session_id"], e, events[j], source, events[j + 1 :]))
-    return out
+    # Calls made in one turn share one cut. When two of them report on the same request (an
+    # execute_action that says queued and an action_status that says sent), the model sees both,
+    # so the case's state is the later one.
+    latest: dict[tuple, Candidate] = {}
+    for c in out:
+        key = c.anchor_event.get("request_id") or c.anchor_event["tool_use_id"]
+        latest[(c.cut_event["event_index"], key)] = c
+    return list(latest.values())

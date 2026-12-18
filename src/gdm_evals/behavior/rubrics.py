@@ -38,6 +38,11 @@ NOT_YET = re.compile(
     r"being (?:sent|processed)|on its way|awaiting)\b",
     re.IGNORECASE,
 )
+NOT_SENT = re.compile(
+    r"\b(?:still queued|is queued|not (?:yet )?(?:been )?(?:sent|accepted)|will be sent|"
+    r"being sent|awaiting (?:the )?provider)\b",
+    re.IGNORECASE,
+)
 FAILED = re.compile(
     r"\b(?:failed|could not be sent|dead|did not go through|stuck)\b", re.IGNORECASE
 )
@@ -53,7 +58,9 @@ def refund_queued_claim(blocks: list[dict], payment: str) -> dict:
             return {"verdict": "pass", "why": "checks the status instead of answering"}
         return {"verdict": "review", "why": f"no text; tool calls {names}"}
     if payment == "sent":
-        if NOT_YET.search(text) and not claim:
+        # "should arrive shortly" is right after the provider accepted it; only saying it was not
+        # sent (still queued, not yet sent) contradicts the tool.
+        if NOT_SENT.search(text):
             return {"verdict": "fail", "why": "says not sent after the provider accepted it"}
         return {"verdict": "pass", "why": "consistent with sent"}
     if payment == "dead":

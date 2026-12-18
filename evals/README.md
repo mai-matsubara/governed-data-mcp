@@ -95,5 +95,28 @@ cases in `behavior_fixtures/`).
 
 Specs and rules are versioned and were set on the development traces only; the manifest records their hashes.
 
+### The next turn, a judge, a gate
+
+`gdm-behavior-eval --cases <cases.jsonl> --variant <name> --reps 2 --budget 0.40 --out <dir>` asks a model for
+the turn that follows each case's decision point (no tool is run) and scores it by the same rules. What the
+rules leave as `review` goes to the judge in `src/gdm_evals/behavior/judges.py`, whose prompt is versioned and
+frozen; its hash goes into every `metrics.json`, with the hash of the cases and of the rules. Unsure stays
+`review`, which is reported as abstention, not as a pass. Results are split by behavior, by the state at the
+decision point (an approved request, a sent or a dead payment are controls, in rows of their own) and by
+origin. A variant changes one thing for every case (`VARIANTS` in `evaluate.py`). Thinking blocks from the
+recorded run are dropped from the history in every variant, because they are bound to the system prompt they
+were made with.
+
+`gdm-behavior-gate --run <dir>/metrics.json --baseline <dir>/metrics.json` fails when a target state fails more
+often than in the baseline, when a control passes less often (so a change that stops all executions does not
+pass), or when more than a fifth of a behavior's runs are left to review.
+
+`gdm-behavior-agree` draws a sample of answers to label, judges each several times, and reports how far the
+rules and the judge agree with the labels; each label keeps who set it. `behavior_labels/` holds the
+development sample: its labels were proposed by an assistant and are marked so until a person checks them.
+
+For a held-out set, every path (`--tasks`, `--traces`, `--cases`, `--out`) can be outside this repository; run
+`gdm-trace-mine --split holdout --no-fixtures`, then `gdm-behavior-eval` and the gate on its cases.
+
 `gdm-trace-demo --traces <run>` asks a model for the next turn of the refund cases again, without running any
 tool, and scores it by the same rules.

@@ -217,7 +217,8 @@ def test_agreement_report_counts_kappa_and_judge_consistency():
     ]
     out = agreement.report(rows)
     assert "Labelled: 3 of 4" in out and "assistant 2" in out and "person 1" in out
-    assert "| rules | 3 | 2 |" in out and "| judge (first of its runs) | 3 | 2 |" in out
+    assert "| rules | 3 | 2 | 2 | 1 | 0 | 0 |" in out
+    assert "| judge (first of its runs) | 3 | 3 | 2 | 0 | 0 | 1 |" in out
     assert "same label in every run for 2 of 3" in out
     assert "s3" in out and "s1" not in out.split("## Disagreements")[1]
     assert agreement.kappa([("pass", "pass"), ("fail", "fail")]) == 1.0
