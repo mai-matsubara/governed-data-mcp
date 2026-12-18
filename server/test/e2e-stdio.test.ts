@@ -25,7 +25,7 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 
 beforeAll(async () => {
   requireData();
-  execFileSync("npx", ["tsc", "-p", "tsconfig.build.json"], { cwd: join(ROOT, "server") });
+  // dist/ is built once by test/global-setup.ts.
   const dir = mkdtempSync(join(tmpdir(), "gdm-e2e-"));
   env = { ...(process.env as Record<string, string>), GDM_SUBJECT: "sam@corp.example", GDM_STATE: join(dir, "state.db") };
   client = new Client({ name: "e2e", version: "0" });

@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PostgresStore, readStateUrl } from "../src/pgstate.js";
 import { requireData } from "./helpers.js";
-import { buildServer, startServer, type Server } from "./fleet.js";
+import { startServer, type Server } from "./fleet.js";
 import { pgStateAvailable, STATE_FILE } from "./stores.js";
 
 const N = 3;
@@ -35,9 +35,8 @@ const fleets: Fleet[] = [
 ];
 
 beforeAll(() => {
-  requireData();
-  buildServer();
-}, 60_000);
+  requireData(); // dist/ is built once by test/global-setup.ts
+});
 
 const count = (rs: Record<string, any>[], d: string) => rs.filter((r) => r.decision === d).length;
 

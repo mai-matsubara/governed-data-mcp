@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { startFakeProvider, type FakeProvider } from "../src/fakepay.js";
 import { loadDirectory } from "../src/identity.js";
 import { mismatchCount, reconcile, runWorker, workOnce } from "../src/payments.js";
@@ -18,7 +18,6 @@ import { Service } from "../src/service.js";
 import { State } from "../src/state.js";
 import type { Store } from "../src/store.js";
 import { makeEngine, POLICY_PATH, ROOT } from "./helpers.js";
-import { buildServer } from "./fleet.js";
 import { breakAudit, dispose, makeStore, pgStateAvailable, STATE_FILE, storeKinds } from "./stores.js";
 
 const dir = loadDirectory(join(ROOT, "config", "principals.yaml"), loadPolicy(POLICY_PATH));
@@ -181,7 +180,7 @@ async function chaos(stateEnv: Record<string, string>, open: () => Store, n: num
 }
 
 describe("payments under faults, three worker processes", () => {
-  beforeAll(() => buildServer(), 60_000);
+  // dist/ is built once by test/global-setup.ts.
 
   it("SQLite file: each refund reaches the provider once, reconciliation finds no difference", async () => {
     const file = join(mkdtempSync(join(tmpdir(), "gdm-pay-")), "state.db");
