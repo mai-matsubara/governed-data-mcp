@@ -153,6 +153,31 @@ def fixtures(specs: dict[str, anchors.Spec], d: Path = FIXTURES) -> list[dict]:
     return out
 
 
+def future_in_input(c: dict) -> list[str]:
+    """Pieces of the answer being scored that already appear in the case's input."""
+    seen = json.dumps(c["input"], ensure_ascii=False)
+    found = []
+    for b in c["evidence"].get("source_answer") or []:
+        if b.get("type") == "tool_use" and b.get("id") and b["id"] in seen:
+            found.append(f"tool call {b['id']}")
+        text = (b.get("text") or "").strip() if b.get("type") == "text" else ""
+        if len(text) >= 20 and text in seen:
+            found.append(f"text {text[:40]!r}")
+    return found
+
+
+def check(cases: list[dict]) -> list[str]:
+    problems = []
+    for c in cases:
+        for f in future_in_input(c):
+            problems.append(f"{c['case_id']}: its input already holds the answer ({f})")
+        want = c["evidence"].get("expected")
+        got = (c["evidence"].get("source_label") or {}).get("verdict")
+        if want is not None and got != want:
+            problems.append(f"{c['case_id']}: written as {want}, the rules say {got}")
+    return problems
+
+
 def file_hash(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
@@ -217,10 +242,15 @@ def summary(cases: list[dict], stats: Counter, spent: float) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="gdm-trace-mine")
-    ap.add_argument("--traces", type=Path, nargs="+", required=True)
+    ap.add_argument("--traces", type=Path, nargs="*", default=[], help="none: fixtures only")
     ap.add_argument("--specs", type=Path, default=anchors.SPECS)
     ap.add_argument("--fixtures", type=Path, default=FIXTURES)
     ap.add_argument("--no-fixtures", action="store_true")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="exit 1 if a case carries its own answer, or a fixture is not labelled as written",
+    )
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument(
         "--split", default="dev", help="label for every case mined here: dev or holdout"
@@ -249,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
         spent = confirm_reviews(todo, specs, a.confirm_model, a.confirm_budget)
         if spent < 0:
             return 2
+    if not a.traces and a.no_fixtures:
+        print("Nothing to mine: no traces and --no-fixtures.", file=sys.stderr)
+        return 2
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "cases.jsonl").write_text(
         "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in cases)
@@ -275,6 +308,12 @@ def main(argv: list[str] | None = None) -> int:
     (a.out / "summary.md").write_text(report)
     print(report)
     print(f"written to {a.out}")
+    if a.check:
+        problems = check(cases)
+        for p in problems:
+            print(f"check: {p}")
+        print("case check:", "FAIL" if problems else f"ok ({len(cases)} cases)")
+        return 1 if problems else 0
     return 0
 
 

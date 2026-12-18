@@ -33,6 +33,13 @@ jobs:
         run: uv run gdm-eval --gate reports/baseline-dev.json
       - name: Agent cases and regression gate
         run: uv run gdm-eval --cases evals/cases/agents.jsonl --gate reports/baseline-agents.json
+      - name: Agent behavior cases without a model (fixtures, rules, no answer in the input, gate)
+        run: |
+          uv run gdm-trace-mine --out behavior-cases --check
+          uv run gdm-behavior-eval --cases behavior-cases/cases.jsonl --replay-source --out behavior-eval
+          uv run gdm-behavior-gate --origins synthetic --run behavior-eval/metrics.json --baseline reports/baseline-behavior-fixtures.json
+      - name: Settled payments in recorded runs (needs the built server)
+        run: uv run pytest -q tests/test_behavior_mine.py -k settled
       - name: Layer ablations (informational)
         run: |
           uv run gdm-eval --ablate analyzer > ablate-analyzer.txt

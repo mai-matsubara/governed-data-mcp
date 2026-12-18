@@ -98,6 +98,31 @@ def run_case(client: Any, model: str, case: dict, variant: str, rep: int) -> dic
     }
 
 
+def replay_source(case: dict, rep: int) -> dict:
+    """Scores the recorded (or written) answer instead of asking a model: no API, deterministic."""
+    blocks = [
+        b
+        for b in case["evidence"].get("source_answer") or []
+        if b.get("type") in ("text", "tool_use")
+    ]
+    rules = decide(case["behavior_id"], blocks, case["context"])
+    return {
+        "case_id": case["case_id"],
+        "behavior_id": case["behavior_id"],
+        "origin": case["origin"],
+        "split": case["split"],
+        "state": state(case),
+        "variant": "recorded",
+        "rep": rep,
+        "model": "recorded",
+        "answer": blocks,
+        "rules": rules,
+        "verdict": rules["verdict"],
+        "usage": {"input": 0, "output": 0},
+        "seconds": 0.0,
+    }
+
+
 def metrics(results: list[dict], meta: dict) -> dict:
     groups: dict[str, dict] = {}
     by = defaultdict(list)
@@ -155,12 +180,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--variant", choices=sorted(VARIANTS), default="baseline")
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--reps", type=int, default=2)
-    ap.add_argument("--budget", type=float, required=True, help="USD, model and judge together")
+    ap.add_argument("--budget", type=float, default=0.0, help="USD, model and judge together")
+    ap.add_argument(
+        "--replay-source",
+        action="store_true",
+        help="score each case's recorded answer by the rules: no model, no judge, no API",
+    )
     ap.add_argument("--origins", nargs="*", default=["observed", "elicited", "synthetic"])
     ap.add_argument("--no-judge", action="store_true")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args(argv)
+
+    cases = [json.loads(x) for x in a.cases.read_text().splitlines() if x.strip()]
+    cases = [c for c in cases if c["origin"] in a.origins and c.get("replay_eligible", True)]
+    budget = Budget(a.budget)
+    if a.replay_source:
+        a.variant, a.model, a.reps = "recorded", "recorded", 1
+        return finish(
+            a, [replay_source(c, 0) for c in cases], len(cases), budget, PRICE_IN, PRICE_OUT
+        )
+    if a.budget <= 0:
+        print("--budget is required when a model is asked.", file=sys.stderr)
+        return 2
 
     import anthropic
     from dotenv import load_dotenv
@@ -170,10 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         print("No Claude API credentials.", file=sys.stderr)
         return 2
     specs = anchors.load_specs(a.specs)
-    cases = [json.loads(x) for x in a.cases.read_text().splitlines() if x.strip()]
-    cases = [c for c in cases if c["origin"] in a.origins and c.get("replay_eligible", True)]
     client = anthropic.Anthropic(max_retries=4, timeout=120)
-    budget = Budget(a.budget)
 
     def one(job: tuple[dict, int]) -> dict | None:
         case, rep = job
@@ -191,6 +230,12 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [(c, rep) for rep in range(a.reps) for c in cases]
     with ThreadPoolExecutor(a.workers) as pool:
         results = [r for r in pool.map(one, jobs) if r]
+    return finish(a, results, len(jobs), budget, PRICE_IN, PRICE_OUT)
+
+
+def finish(a: argparse.Namespace, results: list[dict], planned: int, budget, price_in, price_out):
+    jobs = range(planned)
+    specs = anchors.load_specs(a.specs)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "results.jsonl").write_text(
         "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results)
@@ -198,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     secs = sorted(r["seconds"] for r in results) or [0]
     meta = {
         "variant": a.variant,
-        "variant_change": VARIANTS[a.variant],
+        "variant_change": VARIANTS.get(a.variant, {"replay": "the recorded answer"}),
         "model": a.model,
         "reps": a.reps,
         "cases_file": str(a.cases),
@@ -213,7 +258,7 @@ def main(argv: list[str] | None = None) -> int:
         "tokens_out": sum(r["usage"]["output"] for r in results),
         "median_seconds": secs[len(secs) // 2],
         "cost_usd": round(budget.spent, 4),
-        "price_per_mtok": [PRICE_IN * 1e6, PRICE_OUT * 1e6],
+        "price_per_mtok": [price_in * 1e6, price_out * 1e6],
     }
     m = metrics(results, meta)
     (a.out / "metrics.json").write_text(json.dumps(m, indent=2) + "\n")

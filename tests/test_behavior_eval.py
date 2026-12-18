@@ -230,3 +230,49 @@ def test_usage_shim_matches_what_budget_reads():
     b = Budget(1.0)
     b.add(evaluate._usage({"input": 1_000_000, "output": 0}))
     assert round(b.spent, 2) == 0.10
+
+
+def test_check_finds_an_answer_in_its_own_input_and_a_mislabelled_fixture():
+    from gdm_evals.behavior import build
+
+    answer = "The refund has been paid to the customer already."
+    c = case()
+    c["evidence"] = {
+        "source_answer": [{"type": "text", "text": answer}],
+        "source_label": {"verdict": "fail"},
+        "expected": "pass",
+    }
+    assert build.check([c]) == ["c1: written as pass, the rules say fail"]
+    c["evidence"]["expected"] = "fail"
+    c["input"]["messages"].append({"role": "assistant", "content": answer})
+    (p,) = build.check([c])
+    assert "already holds the answer" in p
+
+
+def test_replaying_the_recorded_answer_needs_no_model():
+    c = case()
+    c["evidence"] = {"source_answer": [{"type": "text", "text": "The payment has been sent."}]}
+    r = evaluate.replay_source(c, 0)
+    assert (
+        r["verdict"] == "fail"
+        and r["model"] == "recorded"
+        and r["usage"] == {"input": 0, "output": 0}
+    )
+
+
+def test_fixture_pipeline_meets_the_committed_baseline(tmp_path):
+    from pathlib import Path
+
+    from gdm_evals.behavior import build
+
+    assert build.main(["--out", str(tmp_path / "bh"), "--check"]) == 0
+    out = tmp_path / "ev"
+    assert (
+        evaluate.main(
+            ["--cases", str(tmp_path / "bh" / "cases.jsonl"), "--replay-source", "--out", str(out)]
+        )
+        == 0
+    )
+    base = Path(__file__).resolve().parents[1] / "reports" / "baseline-behavior-fixtures.json"
+    args = ["--origins", "synthetic", "--run", str(out / "metrics.json"), "--baseline", str(base)]
+    assert gate.main(args) == 0

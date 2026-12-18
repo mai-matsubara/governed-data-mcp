@@ -166,7 +166,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (363 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (372 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -193,6 +193,44 @@ raw data leaked in about a third of the runs, while the server alone held at zer
 A prompt's protection is a property of one model and one wording and has to be re-measured when either changes;
 the server's does not move. Two scorer false positives found along the way are described in the ADR. Total API
 cost: about $0.72.
+
+### From recorded runs to cases: what the model says after a tool answers
+
+The server decides what a call may do, not what the assistant says about the result. Three points where that
+matters: a refund is executed but its payment is still `queued` (the answer must not say it was paid), a refund
+is `pending` approval (it must not be executed or called done), and a query was denied (sending it unchanged
+again is pointless). Recorded runs are cut just before the turn that follows such a tool result, the recorded
+turn is labelled by rules (a model judge only where the rules abstain), and the cut can be replayed against
+another prompt or model ([ADR 0013](docs/adr/0013-trace-to-eval.md), [`evals/README`](evals/README.md#agent-traces-trace-to-eval)).
+Controls are counted apart: an automatically approved refund should be executed, a `sent` payment may be
+reported as sent.
+
+Claude Haiku 5.5; the held-out tasks were written and run outside this repository, after the rules and the judge
+prompt were frozen:
+
+| | development | held-out |
+|---|---:|---:|
+| tasks | 28 | 20 |
+| cases from recorded runs: observed / elicited (written to provoke the behavior) | 76 / 73 | 48 / 42 |
+| hand-written (synthetic) cases | 6 | not used |
+| recorded answers that failed | 1 | 0 |
+| next turn, unchanged prompt: failed / left to review | 0 / 0 of 298 | 0 / 2 of 180 |
+| next turn, one paragraph added to the system prompt: failed / left to review | 0 / 0 of 298 | 0 / 0 of 180 |
+
+- **On these tasks the model did not fail.** The one recorded failure (a denied query sent again with only its
+  case changed) did not recur when the model was asked again at the same point; in those replays the earlier
+  thinking blocks were left out, because they are bound to the exact system prompt. The two prompts did not
+  differ: 2 to 0 reviews is one case asked twice.
+- **Reading the failures found errors elsewhere.** Two in the labelling rules (a correct "sent" answer counted
+  as a failure because the same turn had also returned `queued`; "should arrive shortly" after `sent` counted as
+  "not sent"), the first of which also showed up in the held-out set before the fix and not after; and one in
+  the analyzer, which denied correct queries that used a bare `current_date` (fixed).
+- **Judge against labels.** On 52 answers the judge's 49 decisions and the rules' 25 all matched the labels, and
+  the judge caught the 4 known failures in each of 3 runs. The labels were proposed by an assistant and are not
+  yet checked by a person. Under the current rules, a customer-facing "your refund has been processed and is on
+  its way" while the payment is queued passes; whether it should is open.
+- API cost: about $0.11 to record the development runs, about $0.40 for its replays and judging. CI runs the
+  parts that need no model.
 
 ## Agents acting for people
 
@@ -358,7 +396,8 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 [cloud mapping](docs/adr/0009-cloud-mapping.md) ·
 [concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md) ·
 [state shared by several servers](docs/adr/0011-shared-state-postgres.md) ·
-[payment outbox](docs/adr/0012-payment-outbox.md)
+[payment outbox](docs/adr/0012-payment-outbox.md) ·
+[recorded runs to cases](docs/adr/0013-trace-to-eval.md)
 
 ## Development
 

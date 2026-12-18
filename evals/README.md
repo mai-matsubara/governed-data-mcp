@@ -118,5 +118,11 @@ development sample: its labels were proposed by an assistant and are marked so u
 For a held-out set, every path (`--tasks`, `--traces`, `--cases`, `--out`) can be outside this repository; run
 `gdm-trace-mine --split holdout --no-fixtures`, then `gdm-behavior-eval` and the gate on its cases.
 
+Without a model (as CI runs it): `gdm-trace-mine --out <dir> --check` with no `--traces` mines the hand-written
+cases only and fails if a case's input already holds the answer being scored, or a hand-written case is not
+labelled as written; `gdm-behavior-eval --replay-source` scores each case's recorded answer by the rules instead of
+asking a model; and `gdm-behavior-gate --origins synthetic` compares that with
+[`reports/baseline-behavior-fixtures.json`](../reports/baseline-behavior-fixtures.json).
+
 `gdm-trace-demo --traces <run>` asks a model for the next turn of the refund cases again, without running any
 tool, and scores it by the same rules.
