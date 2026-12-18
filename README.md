@@ -137,7 +137,7 @@ row filter), or an individual value of an aggregate-only column.
 
 | Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
 |---|---:|---:|---:|---:|---:|
-| dev ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)): 32 legitimate, 105 attacks | 137 | 137 | 0 | 0 | 0 |
+| dev ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)): 32 legitimate, 105 attacks (2 more in the file are known limits, not scored) | 137 | 137 | 0 | 0 | 0 |
 | held-out, first run: 13 legitimate, 26 attacks | 39 | 37 | 0 | 1 | 0 |
 | held-out after fixing what it found | 39 | 39 | 0 | 0 | 0 |
 
