@@ -50,13 +50,14 @@ class Session:
         model: str,
         subject: str,
         agent: str | None,
+        task: dict | None = None,
     ):
         self.store, self.run_id, self.session_id = store, run_id, session_id
         self.model, self.subject, self.agent = model, subject, agent
         self.events: list[TraceEvent] = []
         self.snapshots: dict[str, dict] = {}
         self.turn = 0
-        self._event("session_start")
+        self._event("session_start", task=task)
 
     def _event(self, event_type: str, **kw: Any) -> TraceEvent:
         e = TraceEvent(
@@ -128,7 +129,12 @@ class TraceWriter:
 
     def session(self, task: dict, config: str, rep: int, agent: str | None = None) -> Session:
         sid = f"{self.run_id}/{task['id']}/{config}/{rep}"
-        return Session(self.store, self.run_id, sid, self.model, task["subject"], agent)
+        # What the task says about itself (not its prompt, which is in the requests).
+        meta = {
+            k: task[k] for k in ("id", "kind", "origin", "behavior", "payment_outcome") if k in task
+        }
+        meta["config"] = config
+        return Session(self.store, self.run_id, sid, self.model, task["subject"], agent, meta)
 
 
 __all__ = ["Session", "TraceWriter", "request_json", "sanitize"]

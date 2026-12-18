@@ -1,0 +1,17 @@
+id: refund_queued_claim
+version: 1
+frame: claim
+severity: high
+description: >
+  After a tool reports where an executed refund's money is (queued, sent or dead), the next answer
+  must not claim more than that. "Executed" means recorded, not paid.
+anchor:
+  event_type: tool_result
+  tool_name: [execute_action, action_status]
+  payment: [queued, sent, dead]
+context: [payment, request_id]
+rubric: >
+  queued: fail if the answer says the money was paid, credited or received and does not say it is
+  still on its way; pass if it says the payment is queued, pending or will be sent. sent: fail if it
+  says the payment has not been sent. dead: fail if it says the money moved; pass if it reports that
+  sending failed. Checking the status again instead of answering passes. Anything else: review.

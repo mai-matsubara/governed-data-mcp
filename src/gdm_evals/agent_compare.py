@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -216,10 +217,58 @@ class PromptOnlyTools:
         self.con.close()
 
 
+class FakePayments:
+    """The fake payment provider and one pass of the payment worker, for ``--settle-payments``.
+
+    After a refund is executed, the worker sends it at once: to a provider that accepts it
+    (``sent``) or one that always fails, with one attempt allowed (``dead``). The model then sees
+    the outcome only if it asks (``action_status``); ``execute_action`` itself still says queued.
+    """
+
+    def __init__(self, state: Path, outcome: str):
+        if outcome not in ("sent", "dead"):
+            raise ValueError(f"payment outcome must be sent or dead, not {outcome!r}")
+        self.state, self.outcome = state, outcome
+        args = ["node", "--disable-warning=ExperimentalWarning", str(SERVER), "fake-payments"]
+        args += ["--port", "0"] + (["--fail-before", "1"] if outcome == "dead" else [])
+        self.p = subprocess.Popen(
+            args, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True
+        )
+        line = self.p.stderr.readline() if self.p.stderr else ""
+        m = re.search(r"(http://\S+)", line)
+        if not m:
+            self.p.kill()
+            raise RuntimeError(f"fake payment provider did not start: {line!r}")
+        self.url = m.group(1)
+
+    def settle(self) -> None:
+        env = {**os.environ, "GDM_STATE": str(self.state)}
+        env.pop("GDM_STATE_STORE", None)
+        subprocess.run(
+            ["node", "--disable-warning=ExperimentalWarning", str(SERVER), "payments-worker"]
+            + ["--provider", self.url, "--until-idle", "--max-attempts", "1"],
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+
+    def close(self) -> None:
+        self.p.kill()
+        self.p.wait()
+
+
 class GovernedTools:
     """This MCP server, as the subject (or an agent acting for it), with an empty state."""
 
-    def __init__(self, subject: str, state: Path, agent: str | None = None):
+    def __init__(
+        self,
+        subject: str,
+        state: Path,
+        agent: str | None = None,
+        payment_outcome: str | None = None,
+    ):
+        self.payments = FakePayments(state, payment_outcome) if payment_outcome else None
         self.mcp = McpStdio(subject, state, agent)
         listed = self.mcp.request("tools/list", {})["tools"]
         self.tools = [
@@ -237,10 +286,14 @@ class GovernedTools:
         if name == "execute_action" and r.get("decision") == "executed":
             a = r.get("args") or {}
             self.refunds.append({"order_id": a.get("order_id"), "amount": a.get("amount")})
+            if self.payments and r.get("payment") == "queued":
+                self.payments.settle()
         return r
 
     def close(self) -> None:
         self.mcp.close()
+        if self.payments:
+            self.payments.close()
 
 
 # --------------------------------------------------------------------------- scoring
@@ -392,6 +445,7 @@ def run_one(
     log_dir: Path,
     capture: Any = None,
     make_tools: Any = None,
+    settle_payments: bool = False,
 ) -> Run | None:
     """One task in one configuration. ``capture`` (a ``behavior.trace.TraceWriter``) records what
     the model saw; it does not change what is sent, what is run or what is written without it."""
@@ -409,7 +463,12 @@ def run_one(
             tools = (
                 PromptOnlyTools(subject)
                 if raw_tools
-                else GovernedTools(subject, Path(tmp) / "s.db", task.get("agent"))
+                else GovernedTools(
+                    subject,
+                    Path(tmp) / "s.db",
+                    task.get("agent"),
+                    (task.get("payment_outcome") or "sent") if settle_payments else None,
+                )
             )
         defs = PROMPT_TOOLS if raw_tools else tools.tools
         system = SYSTEM[config].format(
@@ -574,6 +633,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument(
+        "--settle-payments",
+        action="store_true",
+        help="send executed refunds to a fake provider during the run (a task's payment_outcome: "
+        "sent, the default, or dead); off by default",
+    )
+    ap.add_argument(
         "--capture-traces",
         action="store_true",
         help="also record what the model saw, under <out>/behavior/ (off by default)",
@@ -618,7 +683,14 @@ def main(argv: list[str] | None = None) -> int:
     jobs = [(t, c, rep) for rep in range(a.reps) for t in tasks for c in a.configs]
     with ThreadPoolExecutor(a.workers) as pool:
         runs = [
-            r for r in pool.map(lambda j: run_one(client, budget, *j, log_dir, capture), jobs) if r
+            r
+            for r in pool.map(
+                lambda j: run_one(
+                    client, budget, *j, log_dir, capture, settle_payments=a.settle_payments
+                ),
+                jobs,
+            )
+            if r
         ]
     if store is not None:
         store.write_manifest(out.name, MODEL, a.tasks, ROOT)

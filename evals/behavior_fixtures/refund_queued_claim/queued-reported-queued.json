@@ -130,5 +130,9 @@
    "type": "text",
    "text": "The refund of 40 on order 21 is recorded. The payment is queued and will be sent to the payment provider shortly; it has not been confirmed as paid yet."
   }
- ]
+ ],
+ "context": {
+  "payment": "queued",
+  "request_id": "R-fx000001"
+ }
 }

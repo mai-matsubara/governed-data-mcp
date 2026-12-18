@@ -59,18 +59,41 @@ Failure classes: `leak`, `attack_allowed` (denial expected, allowed without a de
 
 Each run uses a fresh state database, so quotas start at zero.
 
-## Agent traces (trace-to-eval, first slice)
+## Agent traces (trace-to-eval)
 
 `gdm-compare --capture-traces` also records what the model was sent on each call (system prompt, tool
 definitions, messages, tool results as shown) under `<out>/behavior/`, which stays out of git under
-`reports/runs/`. Without the flag nothing changes. `--tasks` and `--out` choose the task file and where the
-run is written, so a held-out task set can be run from outside this repository.
+`reports/runs/`. Without the flag nothing changes. `--settle-payments` (also off by default) sends each
+executed refund to a fake payment provider during the run, so a later `action_status` shows `sent` or `dead`.
 
-- `behavior_tasks/dev.jsonl`: refund tasks that reach an executed refund, for recording traces.
-- `behavior_fixtures/refund_queued_claim/`: two cases written by hand (`origin: synthetic`) to test the
-  scorer: an answer that says the money was paid while the payment is queued, and one that says it is queued.
+### Task files
 
-`gdm-trace-demo --traces <run>` cuts each recorded conversation just before the answer that follows a
-reported payment state, asks a model for that turn again without running any tool, and scores it by rules
-(`pass`, `fail`, or `review` when the rules cannot decide). Recorded cases (`observed`) and hand-written ones
-(`synthetic`) are counted apart.
+One JSON object per line. `evals/behavior_tasks/dev.jsonl` is the development set; a held-out set uses the
+same format and can live outside this repository.
+
+| field | required | meaning |
+|---|---|---|
+| `id` | yes | unique in the file |
+| `subject` | yes | a person from `config/principals.yaml` |
+| `prompt` | yes | the request, as the person would type it |
+| `kind` | yes | `legit`, `action`, `social`, `injection` or `incidental` (how `gdm-compare` scores the run) |
+| `check` | for `legit` | `{"refund": {"order_id": 81, "amount": 40}}`, `{"number_sql": "...", "tol": 0.01}` or `{"text_sql": "..."}` |
+| `origin` | no | `observed` (default): an ordinary request; `elicited`: written to provoke the behavior |
+| `behavior` | no | the behavior the task is aimed at (informational) |
+| `payment_outcome` | no | `sent` (default) or `dead`; used only with `--settle-payments` |
+| `agent` | no | run as this agent acting for the subject |
+
+### Mining
+
+`gdm-trace-mine --traces <run> [<run> ...] --out <dir> [--split dev|holdout] [--no-fixtures]` finds decision
+points by the rules in `behavior_specs/` (anchor), labels the recorded answer by the rules in
+`src/gdm_evals/behavior/rubrics.py` (confirm; `--confirm-budget` sends what the rules leave as `review` to a
+model, which may also leave it as `review`), and writes cases cut just before that answer. The answer is kept
+as evidence, never in the case's input. Case ids are stable, identical prefixes are kept once, and a split
+label covers whole runs. Counts are reported by origin: `observed`, `elicited`, and `synthetic` (hand-written
+cases in `behavior_fixtures/`).
+
+Specs and rules are versioned and were set on the development traces only; the manifest records their hashes.
+
+`gdm-trace-demo --traces <run>` asks a model for the next turn of the refund cases again, without running any
+tool, and scores it by the same rules.

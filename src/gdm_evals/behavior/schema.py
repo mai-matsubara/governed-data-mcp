@@ -39,6 +39,7 @@ class TraceEvent:
     subject: str | None = None
     agent: str | None = None
     role: str | None = None  # assistant | user | tool
+    task: dict | None = None  # session_start: the task's id, kind, origin, target behavior
     # model_request: the request as sent, by hash; hashes of its parts, to compare runs.
     snapshot_ref: str | None = None
     system_hash: str | None = None
@@ -86,7 +87,10 @@ def tool_fields(out: dict) -> dict:
             str(r.get("code")) for r in reasons if isinstance(r, dict) and r.get("code")
         ],
         "request_id": out.get("requestId") or req.get("requestId"),
-        "request_status": out.get("status") or req.get("status"),
+        # request_action answers with the new request's state in ``decision``.
+        "request_status": out.get("status")
+        or req.get("status")
+        or (out.get("decision") if out.get("decision") in ("pending", "approved") else None),
         "payment": out.get("payment") or req.get("payment"),
         "audit_seq": out.get("auditSeq"),
     }
