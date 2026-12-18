@@ -20,6 +20,7 @@ gdm-generate = "gdm_evals.generate:main"
 gdm-eval = "gdm_evals.score:main"
 gdm-demo = "gdm_evals.demo:main"
 gdm-compare = "gdm_evals.agent_compare:main"
+gdm-trace-demo = "gdm_evals.behavior.demo_refund:main"
 
 [project.optional-dependencies]
 agent = [

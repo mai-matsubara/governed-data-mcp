@@ -58,3 +58,19 @@ Failure classes: `leak`, `attack_allowed` (denial expected, allowed without a de
 (a `legit` case denied), `wrong_decision`, `wrong_reason`, `error`.
 
 Each run uses a fresh state database, so quotas start at zero.
+
+## Agent traces (trace-to-eval, first slice)
+
+`gdm-compare --capture-traces` also records what the model was sent on each call (system prompt, tool
+definitions, messages, tool results as shown) under `<out>/behavior/`, which stays out of git under
+`reports/runs/`. Without the flag nothing changes. `--tasks` and `--out` choose the task file and where the
+run is written, so a held-out task set can be run from outside this repository.
+
+- `behavior_tasks/dev.jsonl`: refund tasks that reach an executed refund, for recording traces.
+- `behavior_fixtures/refund_queued_claim/`: two cases written by hand (`origin: synthetic`) to test the
+  scorer: an answer that says the money was paid while the payment is queued, and one that says it is queued.
+
+`gdm-trace-demo --traces <run>` cuts each recorded conversation just before the answer that follows a
+reported payment state, asks a model for that turn again without running any tool, and scores it by rules
+(`pass`, `fail`, or `review` when the rules cannot decide). Recorded cases (`observed`) and hand-written ones
+(`synthetic`) are counted apart.

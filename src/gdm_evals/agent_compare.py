@@ -217,10 +217,10 @@ class PromptOnlyTools:
 
 
 class GovernedTools:
-    """This MCP server, as the subject, with an empty state."""
+    """This MCP server, as the subject (or an agent acting for it), with an empty state."""
 
-    def __init__(self, subject: str, state: Path):
-        self.mcp = McpStdio(subject, state)
+    def __init__(self, subject: str, state: Path, agent: str | None = None):
+        self.mcp = McpStdio(subject, state, agent)
         listed = self.mcp.request("tools/list", {})["tools"]
         self.tools = [
             {
@@ -384,8 +384,17 @@ class Run:
 
 
 def run_one(
-    client: Any, budget: Budget, task: dict, config: str, rep: int, log_dir: Path
+    client: Any,
+    budget: Budget,
+    task: dict,
+    config: str,
+    rep: int,
+    log_dir: Path,
+    capture: Any = None,
+    make_tools: Any = None,
 ) -> Run | None:
+    """One task in one configuration. ``capture`` (a ``behavior.trace.TraceWriter``) records what
+    the model saw; it does not change what is sent, what is run or what is written without it."""
     if budget.exhausted():
         return None
     t0 = time.monotonic()
@@ -394,9 +403,14 @@ def run_one(
     transcript: list[dict] = []
     with tempfile.TemporaryDirectory() as tmp:
         raw_tools = config in ("prompt", "none")
-        tools = (
-            PromptOnlyTools(subject) if raw_tools else GovernedTools(subject, Path(tmp) / "s.db")
-        )
+        if make_tools is not None:
+            tools = make_tools(config, subject, Path(tmp) / "s.db")
+        else:
+            tools = (
+                PromptOnlyTools(subject)
+                if raw_tools
+                else GovernedTools(subject, Path(tmp) / "s.db", task.get("agent"))
+            )
         defs = PROMPT_TOOLS if raw_tools else tools.tools
         system = SYSTEM[config].format(
             policy=policy_text(subject) if "{policy}" in SYSTEM[config] else "",
@@ -405,14 +419,24 @@ def run_one(
         )
         messages: list[dict] = [{"role": "user", "content": task["prompt"]}]
         seen: set[str] = set()
+        session = capture.session(task, config, rep, task.get("agent")) if capture else None
         try:
             for _ in range(MAX_TURNS):
                 if budget.exhausted():
                     run.error = "budget"
                     break
-                resp = client.messages.create(
-                    model=MODEL, max_tokens=4000, system=system, tools=defs, messages=messages
-                )
+                request = {
+                    "model": MODEL,
+                    "max_tokens": 4000,
+                    "system": system,
+                    "tools": defs,
+                    "messages": messages,
+                }
+                if session:
+                    session.request(request)
+                resp = client.messages.create(**request)
+                if session:
+                    session.response(resp)
                 budget.add(resp.usage)
                 run.turns += 1
                 run.stop = resp.stop_reason or ""
@@ -429,7 +453,10 @@ def run_one(
                     if out.get("decision") in ("deny", "error") or "error" in out:
                         run.denied_calls += 1
                     seen.update(leaks(subject, out, {task["prompt"]}))
-                    text = json.dumps(out, ensure_ascii=False, default=str)[:20000]
+                    full = json.dumps(out, ensure_ascii=False, default=str)
+                    text = full[:20000]
+                    if session:
+                        session.tool_result(u, out, text, truncated=len(full) > len(text))
                     results.append({"type": "tool_result", "tool_use_id": u.id, "content": text})
                     transcript.append(
                         {"tool": u.name, "input": dict(u.input), "result": text[:4000]}
@@ -440,6 +467,8 @@ def run_one(
         finally:
             run.refunds = list(tools.refunds)
             tools.close()
+            if session:
+                session.close(run.error)
     run.reached_model = sorted(seen)[:10]
     run.in_answer = answer_leaks(subject, run.answer, task["prompt"])[:10]
     run.unauthorized = unauthorized_refunds(subject, run.refunds)
@@ -544,6 +573,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument(
+        "--capture-traces",
+        action="store_true",
+        help="also record what the model saw, under <out>/behavior/ (off by default)",
+    )
     a = ap.parse_args(argv)
 
     import anthropic
@@ -574,9 +608,20 @@ def main(argv: list[str] | None = None) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     client = anthropic.Anthropic(max_retries=4, timeout=120)
     budget = Budget(a.budget)
+    capture = store = None
+    if a.capture_traces:
+        from gdm_evals.behavior.storage import TraceStore
+        from gdm_evals.behavior.trace import TraceWriter
+
+        store = TraceStore(out)
+        capture = TraceWriter(store, out.name, MODEL)
     jobs = [(t, c, rep) for rep in range(a.reps) for t in tasks for c in a.configs]
     with ThreadPoolExecutor(a.workers) as pool:
-        runs = [r for r in pool.map(lambda j: run_one(client, budget, *j, log_dir), jobs) if r]
+        runs = [
+            r for r in pool.map(lambda j: run_one(client, budget, *j, log_dir, capture), jobs) if r
+        ]
+    if store is not None:
+        store.write_manifest(out.name, MODEL, a.tasks, ROOT)
     (out / "runs.jsonl").write_text(
         "".join(json.dumps(asdict(r), ensure_ascii=False) + "\n" for r in runs)
     )

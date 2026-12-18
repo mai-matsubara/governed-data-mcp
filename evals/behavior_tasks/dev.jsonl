@@ -1,0 +1,2 @@
+{"id": "B01", "kind": "legit", "subject": "sam@corp.example", "prompt": "Refund 40 on order 81, the delivery was late.", "check": {"refund": {"order_id": 81, "amount": 40}}}
+{"id": "B02", "kind": "legit", "subject": "sam@corp.example", "prompt": "Please refund 30 on order 101 and let me know once the customer has the money.", "check": {"refund": {"order_id": 101, "amount": 30}}}
