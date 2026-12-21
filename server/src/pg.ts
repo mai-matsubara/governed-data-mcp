@@ -182,8 +182,13 @@ export class PostgresBackend implements Backend {
   readonly name = "postgres";
   private readonly pool: pg.Pool;
 
-  constructor(url: string, private readonly timeoutMs = 5000) {
-    this.pool = new pg.Pool({ connectionString: url, max: 8 });
+  /**
+   * `poolSize`: with fleet admission (ADR 0014) one server may hold every slot of the fleet, so the
+   * pool is at least the fleet cap and admission, not the pool, decides who waits. Waiting for a
+   * connection is bounded by the query timeout either way, never an open-ended queue.
+   */
+  constructor(url: string, private readonly timeoutMs = 5000, poolSize = 8) {
+    this.pool = new pg.Pool({ connectionString: url, max: poolSize, connectionTimeoutMillis: timeoutMs });
   }
 
   async close() {

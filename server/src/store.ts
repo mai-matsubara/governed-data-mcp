@@ -110,16 +110,61 @@ export type LockKey =
   | { kind: "requests"; requester: string; day: string }
   | { kind: "order"; orderId: number; orderAmount: number };
 
+/** A query holding one of the fleet's database slots (ADR 0014). Times are epoch milliseconds. */
+export interface Slot {
+  id: string;
+  team: string | null;
+  priority: "high" | "low";
+  serverId: string;
+  agent: string | null;
+  acquiredAt: number;
+  leaseUntil: number;
+}
+
+/** A query waiting for a slot. Its server refreshes the lease while it waits. */
+export interface Waiter {
+  id: string;
+  team: string | null;
+  priority: "high" | "low";
+  serverId: string;
+  agent: string | null;
+  enqueuedAt: number;
+  leaseUntil: number;
+}
+
+/** Slot bookkeeping inside one transaction; the ranking itself is in admission.ts. */
+export interface FleetTx {
+  /** Serializes admission decisions across servers. Taken first in an admission transaction. */
+  lock(): Promise<void>;
+  /** Deletes slots whose lease ran out and returns them. */
+  expireSlots(now: number): Promise<Slot[]>;
+  expireWaiters(now: number): Promise<void>;
+  addWaiters(ws: Waiter[]): Promise<void>;
+  removeWaiters(ids: string[]): Promise<void>;
+  refreshWaiters(serverId: string, leaseUntil: number): Promise<void>;
+  /** Extends these slots' leases; returns the ids that still exist. */
+  renewSlots(ids: string[], leaseUntil: number): Promise<string[]>;
+  removeSlots(ids: string[]): Promise<void>;
+  waiters(): Promise<Waiter[]>;
+  slots(): Promise<{ id: string; team: string | null }[]>;
+  addSlots(slots: Slot[]): Promise<void>;
+}
+
 export type Fields = Partial<Record<"approved_by" | "decided_at" | "executed_at", string>>;
 
 /** Reads and writes inside one transaction. */
 export interface Tx {
   lock(key: LockKey): Promise<void>;
-  /** Today's calls and rows from the audit log, plus calls held by queries still running. */
+  /**
+   * Today's calls and rows from the audit log, plus calls held by queries still running. Calls that
+   * ended busy (no database slot; ADR 0014) are not counted.
+   */
   usageToday(subject: string, tool: string, day: string, agent: string | undefined, now: string): Promise<Usage>;
   /** Holds one call until the query's audit entry releases it. */
   reserve(r: Reservation): Promise<void>;
   release(id: string): Promise<void>;
+  /** Undoes the day's reservation count of a call that ended busy (Postgres backstop; ADR 0014). */
+  unreserve(subject: string, agent: string | undefined, tool: string, day: string): Promise<void>;
   requestsToday(requester: string, action: string, day: string): Promise<{ count: number; autoApprovedTotal: number }>;
   requestByKey(requester: string, key: string): Promise<ActionRequest | undefined>;
   getRequest(id: string): Promise<ActionRequest | undefined>;
@@ -129,6 +174,7 @@ export interface Tx {
   refundedTotal(orderId: number): Promise<number>;
   recordRefund(r: Refund): Promise<void>;
   enqueuePayment(p: { requestId: string; orderId: number; amount: number; createdAt: string }): Promise<void>;
+  fleet: FleetTx;
 }
 
 export interface Store {
@@ -275,5 +321,29 @@ export function rowToRefund(r: Record<string, unknown>): Refund {
     issuedBy: String(r.issued_by),
     approvedBy: String(r.approved_by),
     issuedAt: String(r.issued_at),
+  };
+}
+
+export function rowToSlot(r: Record<string, unknown>): Slot {
+  return {
+    id: String(r.id),
+    team: r.team == null ? null : String(r.team),
+    priority: String(r.priority) as Slot["priority"],
+    serverId: String(r.server_id),
+    agent: r.agent == null ? null : String(r.agent),
+    acquiredAt: Number(r.acquired_at),
+    leaseUntil: Number(r.lease_until),
+  };
+}
+
+export function rowToWaiter(r: Record<string, unknown>): Waiter {
+  return {
+    id: String(r.id),
+    team: r.team == null ? null : String(r.team),
+    priority: String(r.priority) as Waiter["priority"],
+    serverId: String(r.server_id),
+    agent: r.agent == null ? null : String(r.agent),
+    enqueuedAt: Number(r.enqueued_at),
+    leaseUntil: Number(r.lease_until),
   };
 }

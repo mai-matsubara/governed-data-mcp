@@ -4,6 +4,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
+import { Admission, type Ticket } from "./admission.js";
 import type { Engine, QueryResult, TableDescription } from "./engine.js";
 import type { Reason } from "./decide.js";
 import { TOOL_NAMES, type ActionPolicy, type Principal, type ToolName } from "./policy.js";
@@ -48,17 +49,23 @@ export interface ServiceReason {
 }
 
 export interface ServiceResult {
-  decision: "allow" | "deny" | "error" | "pending" | "approved" | "rejected" | "executed";
+  decision: "allow" | "deny" | "error" | "busy" | "pending" | "approved" | "rejected" | "executed";
   reasons: ServiceReason[];
   [k: string]: unknown;
 }
 
 export interface ServiceOptions {
   now?: () => Date;
+  /**
+   * Fleet admission (ADR 0014). Default: on when the policy has a `fleet` section, with no event
+   * log. `false` turns it off.
+   */
+  admission?: Admission | false;
 }
 
 export class Service {
   private readonly now: () => Date;
+  readonly admission: Admission | null;
 
   constructor(
     readonly engine: Engine,
@@ -66,6 +73,15 @@ export class Service {
     opts: ServiceOptions = {},
   ) {
     this.now = opts.now ?? (() => new Date());
+    const fleet = engine.policy.fleet?.database;
+    this.admission =
+      opts.admission === false ? null : (opts.admission ?? (fleet ? new Admission(state, fleet, { queryTimeoutMs: engine.queryTimeoutMs }) : null));
+  }
+
+  /** Team and priority of a call come from the agent's registration, never from the call. */
+  private ticket(p: Principal, requestId: string): Ticket {
+    const a = p.agent !== undefined ? this.engine.policy.agents[p.agent] : undefined;
+    return { requestId, agent: p.agent ?? null, team: a?.team ?? null, priority: a?.priority ?? "low" };
   }
 
   // ---- read tools ---------------------------------------------------------
@@ -156,13 +172,23 @@ export class Service {
       if (refused) return refused;
 
       let r: QueryResult;
+      const adm = this.admission;
       try {
-        r = await this.engine.query(p, sql);
+        r = await this.engine.query(p, sql, adm ? { admit: (work, outcome) => adm.run(this.ticket(p, id), work, outcome) } : {});
       } finally {
         hold.release = id;
       }
       span.setAttribute("gdm.query.tables", (r.analysis?.tables ?? []).join(","));
       const out: ServiceResult = { decision: r.decision, reasons: r.reasons };
+      if (r.decision === "busy") {
+        // Nothing ran: the call is not charged to the daily quota (its audit entry says busy).
+        span.setAttribute("gdm.fleet.busy", r.reasons[0]?.code ?? "");
+        hold.effect = async (t) => {
+          await t.unreserve(p.subject, p.agent, "query", day);
+          return null;
+        };
+        return Object.assign(out, { retryable: true, retryAfterMs: r.retryAfterMs });
+      }
       if (r.decision !== "allow") return out;
       // Rows are charged when the query settles, in its audit entry's transaction: what is left of
       // the budget then is what this result may use, whatever ran meanwhile (ADR 0011).

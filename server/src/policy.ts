@@ -83,6 +83,33 @@ const AgentPolicySchema = z
     tables: z.record(z.string(), AgentTablePolicySchema).default({}),
     /** Per person and agent, on top of the role's quotas. */
     quotas: QuotaSchema.default({}),
+    /** Team whose share of the database this agent's queries count against (ADR 0014). */
+    team: z.string().optional(),
+    /** Rank of this agent's queries when they wait for the database (ADR 0014). */
+    priority: z.enum(["high", "low"]).default("low"),
+  })
+  .strict();
+
+/**
+ * How many queries may run on the database at once, across every server sharing the state, and
+ * per team (ADR 0014). Absent: no admission.
+ */
+const FleetSchema = z
+  .object({
+    database: z
+      .object({
+        max_concurrent_queries: z.number().int().min(1),
+        /** How long a call may wait for a slot before it is told to come back. */
+        max_wait_ms: z.number().int().min(0).default(2000),
+        /** Retry hint returned with busy; jittered ±50%. */
+        retry_after_ms: z.number().int().min(0).default(1000),
+        /** A slot not renewed for this long is reclaimed. Must exceed the query timeout. */
+        lease_ms: z.number().int().min(1).default(15000),
+        /** A low-priority call that has waited this long ranks as high. */
+        low_priority_aging_ms: z.number().int().min(0).default(1000),
+        teams: z.record(z.string(), z.object({ max_concurrent_queries: z.number().int().min(0) }).strict()).default({}),
+      })
+      .strict(),
   })
   .strict();
 
@@ -106,8 +133,23 @@ export const PolicySchema = z
      * registered itself): "as_person" keeps the person's own permissions, "deny" refuses them.
      */
     unregistered_clients: z.enum(["as_person", "deny"]).default("as_person"),
+    fleet: FleetSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((p, ctx) => {
+    const db = p.fleet?.database;
+    if (!db) return;
+    for (const [team, t] of Object.entries(db.teams)) {
+      if (t.max_concurrent_queries > db.max_concurrent_queries) {
+        ctx.addIssue({ code: "custom", path: ["fleet", "database", "teams", team], message: `team ${team} cap exceeds the fleet cap` });
+      }
+    }
+    for (const [name, a] of Object.entries(p.agents)) {
+      if (a.team !== undefined && !db.teams[a.team]) {
+        ctx.addIssue({ code: "custom", path: ["agents", name, "team"], message: `agent ${name}: team ${a.team} is not listed in fleet.database.teams` });
+      }
+    }
+  });
 
 export type Policy = z.infer<typeof PolicySchema>;
 export type RolePolicy = z.infer<typeof RolePolicySchema>;
@@ -116,6 +158,7 @@ export type RowFilter = z.infer<typeof RowFilterSchema>;
 export type ActionPolicy = z.infer<typeof ActionSchema>;
 export type ParamType = z.infer<typeof ParamTypeSchema>;
 export type AgentPolicy = z.infer<typeof AgentPolicySchema>;
+export type FleetPolicy = z.infer<typeof FleetSchema>["database"];
 
 /** Who is calling. Comes from the identity source, never from tool arguments. */
 export interface Principal {

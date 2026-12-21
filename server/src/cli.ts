@@ -77,13 +77,19 @@ async function serveStdio(): Promise<number> {
   await server.connect(new StdioServerTransport());
   const via = principal.agent ? ` through agent ${principal.agent}` : "";
   process.stderr.write(`governed-data-mcp: serving ${principal.subject} (${principal.role})${via} on stdio; state ${stateWhere()}\n`);
+  stopOnSignal(service);
+  return new Promise(() => {}); // run until the client disconnects
+}
+
+/** Frees this server's database slots and flushes its event log before exiting (ADR 0014). */
+function stopOnSignal(service: { admission: { close(): Promise<void> } | null }) {
   const stop = async () => {
+    await service.admission?.close().catch(() => {});
     await shutdownTelemetry();
     process.exit(0);
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  return new Promise(() => {}); // run until the client disconnects
 }
 
 async function serveHttp(): Promise<number> {
@@ -110,6 +116,7 @@ async function serveHttp(): Promise<number> {
   createResourceApp(service, { mcpUrl, issuer, oauthMetadata }).listen(mcpPort, host);
 
   process.stderr.write(`governed-data-mcp: MCP ${mcpUrl}  (OAuth issuer ${issuer}, demo sign-in page; state ${stateWhere()})\n`);
+  stopOnSignal(service);
   return new Promise(() => {});
 }
 

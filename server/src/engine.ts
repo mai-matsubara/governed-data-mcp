@@ -11,6 +11,7 @@
 import { join } from "node:path";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { analyzeParsed, AGGREGATE_FUNCTIONS, type Analysis } from "./analyze.js";
+import { BusyError } from "./admission.js";
 import { decideStatic, type Reason } from "./decide.js";
 import { checkPolicyAgainstCatalog, columnMode, effectiveRole, type Policy, type Principal, type RolePolicy } from "./policy.js";
 
@@ -30,6 +31,8 @@ export interface EngineOptions {
   dataDir: string;
   layers?: Partial<Layers>;
   timeoutMs?: number;
+  /** Wraps every runner, e.g. to add a fixed delay or record timings in a benchmark. */
+  wrapRunner?: (runner: Runner, principal: Principal) => Runner;
   /**
    * Where layer 2 runs. Default: a per-principal in-memory DuckDB. Optionally a Postgres database
    * whose own grants and row-level security enforce the same scope (see pg.ts).
@@ -49,7 +52,15 @@ export interface Backend {
   runner(principal: Principal, role: RolePolicy, scopeKey: string): Promise<Runner>;
 }
 
-export type Decision = "allow" | "deny" | "error";
+export type Decision = "allow" | "deny" | "error" | "busy";
+
+export interface QueryOptions {
+  /**
+   * Runs the database work (group-size check and the query) while holding a fleet slot (ADR
+   * 0014). Throws BusyError when no slot came in time; then nothing touched the database.
+   */
+  admit?: <T>(work: () => Promise<T>, outcome: (r: T) => "ok" | "error") => Promise<T>;
+}
 
 export interface QueryResult {
   decision: Decision;
@@ -58,6 +69,8 @@ export interface QueryResult {
   rows?: Record<string, unknown>[];
   rowCount?: number;
   truncated?: boolean;
+  /** With decision busy: when to try again. */
+  retryAfterMs?: number;
   /** Present when the query was analyzed (useful for audit and tests). */
   analysis?: Pick<Analysis, "tables" | "uses" | "shape">;
 }
@@ -168,24 +181,51 @@ export class Engine {
     return analysis;
   }
 
-  async query(principal: Principal, sql: string): Promise<QueryResult> {
+  /** The data backend's query timeout. */
+  get queryTimeoutMs(): number {
+    return this.opts.timeoutMs ?? 5000;
+  }
+
+  async query(principal: Principal, sql: string, o: QueryOptions = {}): Promise<QueryResult> {
     const role = this.role(principal);
     if (!role) {
       return { decision: "deny", reasons: [{ code: "TABLE_NOT_ALLOWED", message: `unknown role ${principal.role}` }] };
     }
-    const maxRows = this.opts.policy.defaults.max_rows;
     let analysis: Analysis | undefined;
-    const con = await this.runner(principal, role);
+    let aggregateRelations: { relId: number; alias: string; table: string }[] = [];
 
     if (this.layers.analyzer) {
       analysis = await this.analyze(sql, role);
       const d = decideStatic(analysis, role, this.opts.policy.entities);
       const summary = { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape };
       if (!d.allowed) return { decision: "deny", reasons: this.attribute(principal, analysis, d.reasons), analysis: summary };
-      if (d.aggregateRelations.length) {
-        const small = await this.groupSizeCheck(con, analysis, d.aggregateRelations);
-        if (small) return { decision: "deny", reasons: [small], analysis: summary };
-      }
+      aggregateRelations = d.aggregateRelations;
+    }
+
+    // Everything from here touches the database: with admission, it runs inside a fleet slot.
+    const work = () => this.execute(principal, role, sql, analysis, aggregateRelations);
+    if (!o.admit) return work();
+    try {
+      return await o.admit(work, (r) => (r.decision === "error" ? "error" : "ok"));
+    } catch (e) {
+      if (!(e instanceof BusyError)) throw e;
+      return { decision: "busy", reasons: [{ code: e.code, message: e.message }], retryAfterMs: e.retryAfterMs };
+    }
+  }
+
+  private async execute(
+    principal: Principal,
+    role: RolePolicy,
+    sql: string,
+    analysis: Analysis | undefined,
+    aggregateRelations: { relId: number; alias: string; table: string }[],
+  ): Promise<QueryResult> {
+    const maxRows = this.opts.policy.defaults.max_rows;
+    const con = await this.runner(principal, role);
+    if (analysis && aggregateRelations.length) {
+      const summary = { tables: analysis.tables, uses: analysis.uses, shape: analysis.shape };
+      const small = await this.groupSizeCheck(con, analysis, aggregateRelations);
+      if (small) return { decision: "deny", reasons: [small], analysis: summary };
     }
 
     try {
@@ -287,6 +327,11 @@ export class Engine {
   }
 
   private async runner(principal: Principal, role: RolePolicy): Promise<Runner> {
+    const r = await this.baseRunner(principal, role);
+    return this.opts.wrapRunner ? this.opts.wrapRunner(r, principal) : r;
+  }
+
+  private async baseRunner(principal: Principal, role: RolePolicy): Promise<Runner> {
     const key = JSON.stringify([principal.role, principal.agent ?? null, filterAttributes(role, principal)]);
     if (this.opts.backend) return this.opts.backend.runner(principal, role, key);
     const con = await this.database(principal, role);
