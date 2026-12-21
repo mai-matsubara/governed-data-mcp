@@ -86,7 +86,10 @@ body {
 
 .top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
 h1 { font-size: 19px; font-weight: 600; margin: 0 0 2px; letter-spacing: -0.01em; }
-.caption { margin: 0; color: var(--text-2); max-width: 980px; }
+.caption { margin: 0; color: var(--text-2); font-size: 12px; }
+.top { flex-wrap: wrap; row-gap: 2px; align-items: center; }
+.captions { flex: 0 0 100%; }
+.titles { flex: 1 1 0; min-width: 0; }
 .top-right { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
 .badge {
   border: 1px solid var(--border);
@@ -97,6 +100,9 @@ h1 { font-size: 19px; font-weight: 600; margin: 0 0 2px; letter-spacing: -0.01em
   color: var(--text-2);
 }
 .badge::before { content: "⚠ "; color: var(--waiting); }
+.badge.measured::before { content: "● "; color: var(--done); }
+.findings { margin-top: 2px; }
+.findings b { color: var(--text); font-weight: 600; }
 .icon-btn {
   border: 1px solid var(--border);
   background: var(--surface);
@@ -137,7 +143,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
 }
 
 .row { display: grid; grid-template-columns: 176px 1fr; gap: 14px; align-items: center; }
-.grid { width: 176px; height: 176px; display: block; }
+.grid { width: 176px; height: 176px; display: block; align-self: start; }
 .s-idle { fill: var(--idle); }
 .s-waiting { fill: none; stroke: var(--waiting); stroke-width: 2.2px; }
 .s-running { fill: var(--running); }

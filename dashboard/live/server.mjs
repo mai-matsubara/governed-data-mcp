@@ -283,8 +283,11 @@ const server = createServer(async (req, res) => {
     // static files under dashboard/
     let p = decodeURIComponent(url.pathname);
     if (p.endsWith("/")) p += "index.html";
-    const file = normalize(join(root, p));
-    if (!file.startsWith(root + sep)) return reply(res, 403, "forbidden");
+    // The benchmark sample lives outside dashboard/ (reports/fleet-bench/); the manifest in
+    // dashboard/runs/ points there, so serve that one folder too, read-only.
+    const bench = resolve(repo, "reports", "fleet-bench");
+    const file = p.startsWith("/reports/fleet-bench/") ? normalize(join(repo, p)) : normalize(join(root, p));
+    if (!file.startsWith(root + sep) && !file.startsWith(bench + sep)) return reply(res, 403, "forbidden");
     const data = readFileSync(file);
     res.writeHead(200, { "content-type": TYPES[extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" });
     res.end(data);

@@ -4,6 +4,7 @@
 
 import { parseJsonl } from "../lib/schema.js";
 import { buildRun, capsFor, clientState, peakUntil, summarize, valueAt } from "../lib/model.js";
+import { benchRun } from "../lib/bench.js";
 
 const params = new URLSearchParams(location.search);
 const LIVE = params.has("live");
@@ -19,7 +20,7 @@ const state = {
   t: 0,
   T: 1000,
   playing: false,
-  speed: Number(params.get("speed")) === 4 ? 4 : 1,
+  speed: [0.25, 1, 4].includes(Number(params.get("speed"))) ? Number(params.get("speed")) : 1,
   following: LIVE, // live: the clock follows wall time
   live: null,
   lastFrame: 0,
@@ -51,7 +52,10 @@ async function fetchText(url) {
 async function loadManifest() {
   const candidates = params.get("manifest")
     ? [params.get("manifest")]
-    : [document.querySelector('meta[name="manifest"]')?.content ?? "../fixtures/synthetic/manifest.json"];
+    : [
+        document.querySelector('meta[name="manifest"]')?.content ?? "../runs/manifest.json",
+        "../fixtures/synthetic/manifest.json", // fallback only: synthetic, labelled as such on the page
+      ];
   let lastErr;
   for (const c of candidates) {
     try {
@@ -70,6 +74,7 @@ async function loadRun(id) {
   if (state.runs.has(id)) return state.runs.get(id);
   const entry = state.manifest.runs.find((r) => r.id === id);
   if (!entry) throw new Error(`run ${id} is not in the manifest`);
+  if (entry.source === "bench") return loadBenchRun(entry);
   const texts = await Promise.all(entry.events.map((p) => fetchText(new URL(p, state.manifestUrl))));
   const events = [];
   let invalid = 0;
@@ -89,7 +94,31 @@ async function loadRun(id) {
   return run;
 }
 
+async function loadBenchRun(entry) {
+  const url = (p) => new URL(p, state.manifestUrl);
+  const lines = (t) => t.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+  const [runJson, calls, traces, texts] = await Promise.all([
+    fetchText(url(entry.run_json)).then(JSON.parse),
+    fetchText(url(entry.calls)).then(lines),
+    Promise.all(entry.traces.map((p) => fetchText(url(p)).then(lines))),
+    Promise.all(entry.events.map((p) => fetchText(url(p)))),
+  ]);
+  const events = [];
+  let invalid = 0;
+  for (const t of texts) {
+    const r = parseJsonl(t);
+    events.push(...r.events);
+    invalid += r.errors.length;
+    for (const e of r.errors.slice(0, 3)) console.warn(`invalid line ${e.line} in run ${entry.id}: ${e.errors.join("; ")}`);
+  }
+  const model = benchRun({ run: runJson, calls, traces, events, fleet: entry.fleet });
+  const run = { entry, events, clientMap: [], invalid, model, dirty: false, bench: true };
+  state.runs.set(entry.id, run);
+  return run;
+}
+
 function modelOf(run) {
+  if (run.bench) return run.model;
   if (run.dirty || !run.model) {
     run.model = buildRun({
       events: run.events,
@@ -183,10 +212,11 @@ function describeSide(side) {
   const e = side.run.entry;
   const caps = sideCaps(side);
   side.title.textContent = e.label;
-  const who = `${e.clients} clients · ${e.servers.length} servers`;
+  const dur = e.client_policy?.duration_ms ? ` · ${e.client_policy.duration_ms / 1000} s` : "";
+  const who = `${e.clients} clients · ${e.servers.length} servers${dur}`;
   side.sub.textContent = caps.enforced
-    ? `${who} · database cap ${caps.cap}; teams ${teamCapText(caps.teamCaps)}`
-    : `${who} · no cap enforced; dashed lines show the proposed caps`;
+    ? `${who} · cap ${caps.cap} (${teamCapText(caps.teamCaps)})`
+    : `${who} · no cap enforced; dashed lines: proposed caps`;
   side.grid.setAttribute("aria-label", `${e.clients} simulated clients, ${e.label}`);
 }
 
@@ -195,6 +225,10 @@ function buildDots(side) {
   const ids = m ? [...m.clients.keys()].sort() : [];
   const shown = ids.slice(0, MAX_DOTS);
   side.grid.replaceChildren();
+  // as many rows as the clients need (50 clients: 5 rows), so the panel does not hold empty space
+  const rows = Math.max(1, Math.ceil(shown.length / 10));
+  side.grid.setAttribute("viewBox", `0 0 200 ${rows * 20}`);
+  side.grid.style.height = `${(rows * 20 * 176) / 200}px`;
   side.dots = shown.map((id, i) => {
     const col = i % 10;
     const row = Math.floor(i / 10);
@@ -454,6 +488,7 @@ function updateTiles(side, t) {
   if (s.failedBy.error) parts.push(`${s.failedBy.error} query timeout or error`);
   if (s.failedBy.busy) parts.push(`${s.failedBy.busy} busy after retries`);
   if (s.failedBy.lost) parts.push(`${s.failedBy.lost} lost with a server`);
+  if (!parts.length && s.busyRetried) parts.push(`${s.busyRetried} busy answers retried`);
   T.failSub.textContent = parts.length ? parts.join(" · ") : "none so far";
   T.peak.innerHTML = `${s.peak} <small>${caps.cap !== null ? `/ cap ${caps.cap}` : ""}</small>`;
   if (caps.cap === null) T.peakSub.textContent = "no cap configured";
@@ -463,10 +498,16 @@ function updateTiles(side, t) {
   T.lat.textContent = fmtS(s.latencyP95);
   T.latSub.textContent = s.latencyP50 === null ? "first request to success" : `p50 ${fmtS(s.latencyP50)} · incl. waits, retries`;
 
-  const hi =
+  // "Urgent" clients are the ones registered high priority; priority only applies in condition C.
+  const prio = side.run.entry.condition === "C" || (!side.run.bench && s.high.calls > 0);
+  let hi =
     s.high.calls > 0
-      ? `High priority p95 <b>${fmtS(s.high.latencyP95)}</b> (${s.high.ok} of ${s.high.calls} ok)`
+      ? `${prio ? "High priority" : "Urgent clients (no priority here)"} p95 <b>${fmtS(s.high.latencyP95)}</b>, others ${fmtS(s.others.latencyP95)}`
       : "No high-priority calls";
+  const e = side.run.entry;
+  const b = e.condition === "C" && (state.manifest.runs ?? []).find((r) => r.condition === "B" && !/kill/.test(r.id) && r.clients === e.clients && r.metrics);
+  if (b && s.high.calls > 0)
+    hi += `; the same clients in ${esc(b.id)} (no priority): ${fmtS(b.metrics.high_completion_p95)}`;
   const qw = s.queueWaitP50 === null ? "no admission queue" : `<b>${fmtS(s.queueWaitP50)} / ${fmtS(s.queueWaitP95)}</b>`;
   const inv = side.run.invalid ? ` · <span class="warn">${side.run.invalid} invalid lines skipped</span>` : "";
   const teamNote = caps.enforced ? "" : " · *proposed team caps, not enforced; pale bar = highest so far";
@@ -502,17 +543,30 @@ function captions() {
   const backends = [...new Set(entries.map((e) => e.backend?.description).filter(Boolean))];
   const policies = [...new Set(entries.map((e) => e.client_policy?.description).filter(Boolean))];
   const same = entries.length === 2 && entries[0].clients === entries[1].clients;
+  const setups = [...new Set(entries.map((e) => e.setup).filter(Boolean))];
+  const measured = entries.length > 0 && entries.every((e) => e.measured);
   let text = "Each dot is a simulated client, not an LLM agent. ";
-  if (same) text += "Both sides replay the same burst. ";
+  if (same) text += measured ? "Two separate runs with the same setup and N. " : "Both sides replay the same burst. ";
+  if (setups.length) text += `${setups.join("; ")}. `;
   if (policies.length) text += `Clients: ${policies.join("; ")}. `;
-  if (backends.length) text += `Database: ${backends.join("; ")}.`;
+  if (backends.length) text += `Database: ${backends.join("; ")}. `;
+  if (measured && entries.some((e) => e.backend?.kind === "delay"))
+    text += "A fixed delay does not grow with load, so the side without a limit is not slowed down; the limit changes how many queries reach the database at once.";
   $("#caption").textContent = text;
   const badge = $("#badge");
-  badge.hidden = !m.synthetic && !LIVE;
+  badge.hidden = !m.synthetic && !LIVE && !m.badge;
+  badge.classList.toggle("measured", !m.synthetic && !LIVE);
   badge.textContent = m.synthetic
     ? LIVE ? "Live simulation, not measured" : "Synthetic fixture, not measured"
-    : "Live";
+    : LIVE ? "Live" : (m.badge ?? "Measured");
   badge.title = m.note ?? "";
+  const f = $("#findings");
+  const findings = m.findings ?? [];
+  f.hidden = !findings.length;
+  f.innerHTML = findings.length
+    ? `<b>Not met in the benchmark</b> (${esc(m.findings_source ?? "results")}): ` +
+      findings.map((x) => `${esc(x.criterion)}: measured ${esc(x.measured)}`).join("; ") + "."
+    : "";
 }
 
 function render(force = false) {

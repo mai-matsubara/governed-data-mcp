@@ -27,6 +27,8 @@ test("schema rejects what v1 does not allow", () => {
   assert.match(validateEvent({ ...ok, ts: "2026-01-01T00:00:00Z" }).join(), /milliseconds/);
   assert.match(validateEvent({ ...ok, event: "finished" }).join(), /exec_ms is required/);
   assert.match(validateEvent({ ...ok, event: "timed_out", queue_wait_ms: 2000 }).join(), /reason_code on timed_out/);
+  assert.deepEqual(validateEvent({ ...ok, event: "queued", reason_code: "TEAM_BUSY" }), []);
+  assert.match(validateEvent({ ...ok, event: "queued", reason_code: "ok" }).join(), /reason_code on queued/);
   assert.match(validateEvent({ ...ok, priority: "high", aged: true }).join(), /aged applies to low/);
   assert.deepEqual(validateEvent(null), ["not a JSON object"]);
 });

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- The run this page shows by default. Real benchmark runs: point this at their manifest
-       (or open the page with ?manifest=path). -->
-  <meta name="manifest" content="../fixtures/synthetic/manifest.json">
+  <!-- The runs this page shows by default: the benchmark sample (built by dashboard/bench/build-manifest.mjs).
+       If it cannot be loaded the page falls back to the synthetic fixture and says so. ?manifest=path overrides. -->
+  <meta name="manifest" content="../runs/manifest.json">
   <title>Fleet admission: the same burst, side by side</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
@@ -14,11 +14,14 @@
   <header class="top">
     <div class="titles">
       <h1 id="title">The same burst, with and without fleet admission</h1>
-      <p class="caption" id="caption">Each dot is a simulated client sending fixed read-only query calls through the server. They are not LLM agents.</p>
     </div>
     <div class="top-right">
       <span class="badge" id="badge" hidden></span>
       <button class="icon-btn" id="theme" type="button" aria-label="Switch light and dark">◐</button>
+    </div>
+    <div class="captions">
+      <p class="caption" id="caption">Each dot is a simulated client sending fixed read-only query calls through the server. They are not LLM agents.</p>
+      <p class="caption findings" id="findings" hidden></p>
     </div>
   </header>
 
@@ -42,6 +45,7 @@
     <span class="clock" id="clock">0.0 s</span>
     <input type="range" id="scrub" min="0" max="1000" value="0" step="1" aria-label="Time">
     <div class="seg" role="group" aria-label="Speed">
+      <button type="button" data-speed="0.25">¼×</button>
       <button type="button" data-speed="1" class="on">1×</button>
       <button type="button" data-speed="4">4×</button>
     </div>

@@ -34,6 +34,7 @@ export const FIELDS = [
 const TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const BUSY = ["FLEET_BUSY", "TEAM_BUSY"];
 const REASONS = {
+  queued: [null, ...BUSY], // which cap made the call wait, when the server knows
   finished: ["ok", "error", "LEASE_LOST"],
   rejected: [...BUSY, "LEASE_LOST"],
   timed_out: BUSY,
@@ -125,7 +126,9 @@ export function parseJsonl(text) {
 }
 
 /**
- * Check ordering inside one server's file: seq strictly increases and ts never goes back.
+ * Check ordering inside one server's file: seq strictly increases. ts may go back: `finished` is
+ * written once its slot is freed, with ts = when the database work ended (ADR 0014), so a line can
+ * carry an earlier ts than the one before it. Readers merge by (ts, server_id, seq).
  * @param {object[]} events in file order
  */
 export function checkFileOrder(events) {
@@ -134,7 +137,6 @@ export function checkFileOrder(events) {
     const a = events[i - 1];
     const b = events[i];
     if (b.seq <= a.seq) errs.push(`seq does not increase at ${b.request_id} (${a.seq} then ${b.seq})`);
-    if (b.ts < a.ts) errs.push(`ts goes back at ${b.request_id}`);
   }
   return errs;
 }

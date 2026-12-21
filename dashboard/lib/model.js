@@ -219,10 +219,13 @@ function callsOf(run) {
   const calls = new Map();
   for (const r of run.requests.values()) {
     const k = `${r.client}\u0000${r.call}`;
-    if (!calls.has(k)) calls.set(k, { client: r.client, priority: r.priority, attempts: [] });
+    if (!calls.has(k)) calls.set(k, { client: r.client, priority: r.priority, urgent: false, attempts: [] });
     const c = calls.get(k);
     c.attempts.push(r);
     if (r.priority === "high") c.priority = "high";
+    // "urgent": the clients registered as high priority. In a benchmark run they exist in every
+    // condition (priority only applies in C), so they can be compared across conditions.
+    if (r.urgent ?? r.priority === "high") c.urgent = true;
   }
   for (const c of calls.values()) c.attempts.sort((a, b) => a.attempt - b.attempt || a.tReq - b.tReq);
   return [...calls.values()];
@@ -242,6 +245,7 @@ export function summarize(run, t = Infinity, { cap = null, teamCaps = {} } = {})
   const failed = { busy: 0, error: 0, lost: 0 };
   const latency = [];
   const latencyHigh = [];
+  const latencyOthers = [];
   let highOk = 0;
   let highDone = 0;
   for (const c of calls) {
@@ -255,29 +259,40 @@ export function summarize(run, t = Infinity, { cap = null, teamCaps = {} } = {})
     if (win) {
       ok++;
       latency.push(win.tEnd - first.tReq);
-      if (c.priority === "high") {
+      if (c.urgent) {
         latencyHigh.push(win.tEnd - first.tReq);
         highOk++;
         highDone++;
-      }
+      } else latencyOthers.push(win.tEnd - first.tReq);
     } else if (last.tEnd !== null && last.tEnd <= t && lastIsFinal && last.outcome !== "ok") {
       failed[last.outcome] = (failed[last.outcome] ?? 0) + 1;
-      if (c.priority === "high") highDone++;
+      if (c.urgent) highDone++;
     }
   }
   const reqs = [...run.requests.values()];
-  const queueWait = reqs.filter((r) => r.queueWait !== null && r.tEnd !== null && (r.tAdmitted ?? r.tEnd) <= t).map((r) => r.queueWait);
-  const exec = reqs.filter((r) => r.exec !== null && r.tEnd <= t).map((r) => r.exec);
+  let queueWait;
+  let exec;
+  if (run.attemptStats) {
+    // attempt-level values that the calls do not carry (benchmark runs: events and traces)
+    queueWait = run.attemptStats.queueWait.filter((x) => x.t <= t).map((x) => x.v);
+    exec = run.attemptStats.exec.filter((x) => x.t <= t).map((x) => x.v);
+  } else {
+    queueWait = reqs.filter((r) => r.queueWait !== null && r.tEnd !== null && (r.tAdmitted ?? r.tEnd) <= t).map((r) => r.queueWait);
+    exec = reqs.filter((r) => r.exec !== null && r.tEnd <= t).map((r) => r.exec);
+  }
   const peak = peakUntil(run.db, t);
   const teamPeaks = {};
   for (const [team, s] of Object.entries(run.teamSeries)) teamPeaks[team] = peakUntil(s, t);
   const done = ok + failed.busy + failed.error + failed.lost;
+  // busy answers that a client retried (benchmark calls carry the count)
+  const busyRetried = reqs.reduce((n, r) => n + (r.busy && r.tEnd !== null && r.tEnd <= t ? r.busy : 0), 0);
   const end = Math.min(t, run.duration);
   return {
     issued,
     ok,
     failed: failed.busy + failed.error + failed.lost,
     failedBy: failed,
+    busyRetried,
     successRate: done ? ok / done : null,
     throughput: end > 0 ? ok / (end / 1000) : null,
     peak,
@@ -295,11 +310,12 @@ export function summarize(run, t = Infinity, { cap = null, teamCaps = {} } = {})
     execP50: percentile(exec, 50),
     execP95: percentile(exec, 95),
     high: {
-      calls: calls.filter((c) => c.priority === "high" && c.attempts[0].tReq <= t).length,
+      calls: calls.filter((c) => c.urgent && c.attempts[0].tReq <= t).length,
       ok: highOk,
       done: highDone,
       latencyP95: percentile(latencyHigh, 95),
     },
+    others: { latencyP95: percentile(latencyOthers, 95) },
   };
 }
 
