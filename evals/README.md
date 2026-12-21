@@ -115,6 +115,18 @@ pass), or when more than a fifth of a behavior's runs are left to review.
 rules and the judge agree with the labels; each label keeps who set it. `behavior_labels/` holds the
 development sample: its labels were proposed by an assistant and are marked so until a person checks them.
 
+To relabel by hand, one answer at a time (`p` pass, `f` fail, `u` unsure, Enter keeps the label shown, `s`
+skips, `q` stops; a note can follow each label). Every answer is saved as it is labelled, and a rerun skips the
+answers the same person already labelled. The label that was there first is kept as `proposed`, so the report
+counts how many proposals were changed and lists them; `report --by owner` gives agreement over that person's
+labels only:
+
+```bash
+uv run gdm-behavior-agree label --labels evals/behavior_labels/dev-sample.jsonl --by owner --only needs_owner
+uv run gdm-behavior-agree label --labels evals/behavior_labels/dev-sample.jsonl --by owner
+uv run gdm-behavior-agree report --labels evals/behavior_labels/dev-sample.jsonl --by owner
+```
+
 For a held-out set, every path (`--tasks`, `--traces`, `--cases`, `--out`) can be outside this repository; run
 `gdm-trace-mine --split holdout --no-fixtures`, then `gdm-behavior-eval` and the gate on its cases.
 
