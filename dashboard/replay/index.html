@@ -20,12 +20,14 @@
       <button class="icon-btn" id="theme" type="button" aria-label="Switch light and dark">◐</button>
     </div>
     <div class="captions">
+      <p class="headline" id="headline" hidden></p>
       <p class="caption" id="caption">Each dot is a simulated client sending fixed read-only query calls through the server. They are not LLM agents.</p>
       <p class="caption findings" id="findings" hidden></p>
     </div>
   </header>
 
   <div class="legend" aria-label="Legend">
+    <select class="run-select preset" id="preset" aria-label="Runs" hidden></select>
     <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot s-idle"/></svg>Idle</span>
     <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="4.2" class="dot s-waiting"/></svg>Waiting for a slot or a retry</span>
     <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot s-running"/></svg>Running on the database</span>
@@ -68,10 +70,10 @@
     <div class="row">
       <svg class="grid" viewBox="0 0 200 200" role="img"></svg>
       <div class="tiles">
-        <div class="tile"><div class="t-label">Succeeded</div><div class="t-value v-ok">–</div><div class="t-sub s-ok"></div></div>
+        <div class="tile"><div class="t-label">Calls completed</div><div class="t-value v-ok">–</div><div class="t-sub s-ok"></div></div>
         <div class="tile"><div class="t-label">Timed out or failed</div><div class="t-value v-fail">–</div><div class="t-sub s-fail"></div></div>
         <div class="tile"><div class="t-label">Peak on database</div><div class="t-value v-peak">–</div><div class="t-sub s-peak"></div></div>
-        <div class="tile"><div class="t-label">p95 latency per call</div><div class="t-value v-lat">–</div><div class="t-sub s-lat"></div></div>
+        <div class="tile"><div class="t-label">Database exec p95</div><div class="t-value v-lat">–</div><div class="t-sub s-lat"></div></div>
       </div>
     </div>
     <div class="chart-wrap">

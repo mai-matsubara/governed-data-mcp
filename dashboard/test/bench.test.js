@@ -8,15 +8,17 @@ import { clientState, summarize, valueAt } from "../lib/model.js";
 import { checkFileOrder, parseJsonl } from "../lib/schema.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const sample = join(here, "..", "..", "reports", "fleet-bench", "sample");
+const bench = join(here, "..", "..", "reports", "fleet-bench");
+const sample = join(bench, "sample");
+const sampleReal = join(bench, "sample-real");
 const jsonl = (p) =>
   readFileSync(p, "utf8")
     .split("\n")
     .filter((l) => l.trim())
     .map((l) => JSON.parse(l));
 
-function load(name) {
-  const dir = join(sample, name);
+function load(name, root = sample) {
+  const dir = join(root, name);
   const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
   const files = readdirSync(dir);
   const traces = files.filter((f) => f.startsWith("trace-")).sort().map((f) => jsonl(join(dir, f)));
@@ -83,4 +85,24 @@ test("the benchmark sample: the dashboard's numbers agree with run.json", { skip
   assert.equal(kill.marks[0].kind, "server_killed");
   const k = Date.parse(kill.marks[0].ts) - kill.t0;
   assert.ok(valueAt(kill.slots, k + 100) > valueAt(kill.db, k + 100), "a dead server's slots are held after the kill");
+});
+
+const hasReal = existsSync(join(sampleReal, "C-n100", "run.json"));
+
+test("the real-backend sample: every call is paired by request_id, the window matches run.json", { skip: !hasReal && "no sample-real" }, () => {
+  for (const name of readdirSync(sampleReal).filter((n) => existsSync(join(sampleReal, n, "run.json")))) {
+    for (const f of readdirSync(join(sampleReal, name)).filter((x) => x.startsWith("events-"))) {
+      const { events, errors } = parseJsonl(readFileSync(join(sampleReal, name, f), "utf8"));
+      assert.deepEqual(errors, [], `${name}/${f}`);
+      assert.deepEqual(checkFileOrder(events), [], `${name}/${f}`);
+    }
+    const { run, model } = load(name, sampleReal);
+    const s = summarize(model);
+    assert.equal(model.matching.exact, model.matching.of, `${name}: every call paired by request_id`);
+    assert.equal(model.matching.matched, model.matching.of, `${name}: every call paired`);
+    if (run.sample_window?.kept) assert.equal(s.issued, run.sample_window.kept.calls, `${name}: calls kept in the window`);
+    const w = run.sample_window;
+    if (w?.start_ms > 0) assert.ok(model.marks.some((m) => m.kind === "window_start"), `${name}: window start marked`);
+    if (w && w.end_ms < run.duration) assert.ok(model.marks.some((m) => m.kind === "window_end"), `${name}: window end marked`);
+  }
 });

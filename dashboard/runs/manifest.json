@@ -2,8 +2,8 @@
   "format": "gdm-fleet-dashboard/1",
   "title": "The same burst, with and without fleet admission",
   "synthetic": false,
-  "badge": "Measured: 3 local server processes, shared Postgres state, N = 50",
-  "note": "Three gdm serve-http processes sharing Postgres state. Sample runs from reports/fleet-bench/sample, written by server/bench/fleet.ts. With the delay backend every database call takes the same extra 200 ms however many run at once, so the run without a limit is not slowed down by its load; what the limit changes here is how many queries reach the database at once.",
+  "badge": "Measured: 3 local server processes, shared Postgres state",
+  "note": "Three gdm serve-http processes sharing Postgres state. Sample runs from reports/fleet-bench/, written by server/bench/fleet.ts.",
   "findings_source": "reports/fleet-bench/summary.md",
   "findings": [
     {
@@ -13,6 +13,20 @@
     {
       "criterion": "high-priority completion p95, C vs B, N = 100: ≤ 50 %",
       "measured": "2197 vs 2170 ms (101 %)"
+    }
+  ],
+  "preset_findings": [
+    {
+      "preset": "real-n100",
+      "criterion": "high-priority completion p95, C-n100 vs B-n100 (one run each, whole run): ≤ 50 %",
+      "measured": "837 vs 881 ms (95 %)",
+      "met": false
+    },
+    {
+      "preset": "delay-n50",
+      "criterion": "high-priority completion p95, C-n50 vs B-n50 (one run each, whole run): ≤ 50 %",
+      "measured": "1100 vs 1180 ms (93 %)",
+      "met": false
     }
   ],
   "reference_fleet": {
@@ -29,14 +43,404 @@
       }
     }
   },
+  "presets": [
+    {
+      "id": "real-n100",
+      "label": "Real backend, N = 100",
+      "pair": [
+        "A-n100",
+        "C-n100"
+      ],
+      "note": null,
+      "runs": [
+        "A-n100",
+        "C-n100",
+        "B-n100",
+        "B-n100-kill"
+      ]
+    },
+    {
+      "id": "delay-n50",
+      "label": "Delay backend, N = 50",
+      "pair": [
+        "A-n50",
+        "C-n50"
+      ],
+      "note": "This preset shows only how many queries reach the database at once: with a fixed delay a query takes the same time however many run, so it hides the slowdown that the real-backend runs show, and the side without a limit looks faster.",
+      "runs": [
+        "A-n50",
+        "C-n50",
+        "B-n50",
+        "B-n50-kill"
+      ]
+    }
+  ],
   "default_pair": [
-    "A-n50",
-    "C-n50"
+    "A-n100",
+    "C-n100"
   ],
   "runs": [
     {
+      "id": "A-n100",
+      "label": "No fleet limit",
+      "preset": "real-n100",
+      "window": {
+        "start_ms": 0,
+        "end_ms": 3000,
+        "run_ms": 8000,
+        "note": "calls whose first attempt started in [t0+start_ms, t0+end_ms), with all their events and database calls; metrics are of the whole run"
+      },
+      "condition": "A",
+      "run_id": "bench-A-n100-a3fc5b",
+      "started_at": "2026-12-21T21:58:45.364Z",
+      "clients": 100,
+      "servers": [
+        "s0",
+        "s1",
+        "s2"
+      ],
+      "source": "bench",
+      "measured": true,
+      "client_policy": {
+        "kind": "simulated",
+        "description": "simulated clients (no model) in a closed loop, retrying busy up to 3 times",
+        "duration_ms": 8000,
+        "max_retries": 3
+      },
+      "backend": {
+        "kind": "real",
+        "description": "Real backend, no injected delay (DuckDB in each server process, heavier queries)",
+        "delay_ms": 0
+      },
+      "setup": "Three gdm serve-http processes sharing Postgres state",
+      "fleet": null,
+      "run_json": "../../reports/fleet-bench/sample-real/A-n100/run.json",
+      "calls": "../../reports/fleet-bench/sample-real/A-n100/calls.jsonl",
+      "traces": [
+        "../../reports/fleet-bench/sample-real/A-n100/trace-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/A-n100/trace-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/A-n100/trace-s2.jsonl"
+      ],
+      "events": [],
+      "marks": [],
+      "metrics": {
+        "condition": "A",
+        "clients": 100,
+        "delay_ms": 0,
+        "duration_ms": 8000,
+        "calls": 380,
+        "success_rate": 1,
+        "throughput_qps": 35,
+        "busy_attempt_rate": 0,
+        "gave_up_busy": 0,
+        "errors": 0,
+        "queue_wait_p50": 0,
+        "queue_wait_p95": 0,
+        "queue_wait_max": 0,
+        "exec_p50": 585,
+        "exec_p95": 2061,
+        "completion_p50": 2599,
+        "completion_p95": 3721,
+        "high_completion_p50": 2095,
+        "high_completion_p95": 2997,
+        "low_completion_p95": 3889,
+        "low_allowed": 301,
+        "aged_admissions": 0,
+        "peak_global": 66,
+        "peak_teams": {
+          "finance": 35,
+          "analytics": 23,
+          "support": 30
+        },
+        "cap_violations": null
+      }
+    },
+    {
+      "id": "C-n100",
+      "label": "Fleet admission: caps and two priorities",
+      "preset": "real-n100",
+      "window": {
+        "start_ms": 0,
+        "end_ms": 3000,
+        "run_ms": 8000,
+        "note": "calls whose first attempt started in [t0+start_ms, t0+end_ms), with all their events and database calls; metrics are of the whole run"
+      },
+      "condition": "C",
+      "run_id": "bench-C-n100-3daecd",
+      "started_at": "2026-12-21T21:59:13.382Z",
+      "clients": 100,
+      "servers": [
+        "s0",
+        "s1",
+        "s2"
+      ],
+      "source": "bench",
+      "measured": true,
+      "client_policy": {
+        "kind": "simulated",
+        "description": "simulated clients (no model) in a closed loop, retrying busy up to 3 times",
+        "duration_ms": 8000,
+        "max_retries": 3
+      },
+      "backend": {
+        "kind": "real",
+        "description": "Real backend, no injected delay (DuckDB in each server process, heavier queries)",
+        "delay_ms": 0
+      },
+      "setup": "Three gdm serve-http processes sharing Postgres state",
+      "fleet": {
+        "max_concurrent_queries": 10,
+        "teams": {
+          "finance": {
+            "max_concurrent_queries": 4
+          },
+          "analytics": {
+            "max_concurrent_queries": 3
+          },
+          "support": {
+            "max_concurrent_queries": 3
+          }
+        }
+      },
+      "run_json": "../../reports/fleet-bench/sample-real/C-n100/run.json",
+      "calls": "../../reports/fleet-bench/sample-real/C-n100/calls.jsonl",
+      "traces": [
+        "../../reports/fleet-bench/sample-real/C-n100/trace-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/C-n100/trace-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/C-n100/trace-s2.jsonl"
+      ],
+      "events": [
+        "../../reports/fleet-bench/sample-real/C-n100/events-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/C-n100/events-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/C-n100/events-s2.jsonl"
+      ],
+      "marks": [],
+      "metrics": {
+        "condition": "C",
+        "clients": 100,
+        "delay_ms": 0,
+        "duration_ms": 8000,
+        "calls": 1533,
+        "success_rate": 1,
+        "throughput_qps": 179.125,
+        "busy_attempt_rate": 0.029746835443037974,
+        "gave_up_busy": 0,
+        "errors": 0,
+        "queue_wait_p50": 271,
+        "queue_wait_p95": 1113,
+        "queue_wait_max": 2005,
+        "exec_p50": 1,
+        "exec_p95": 70,
+        "completion_p50": 292,
+        "completion_p95": 1325,
+        "high_completion_p50": 747,
+        "high_completion_p95": 837,
+        "low_completion_p95": 2162,
+        "low_allowed": 1292,
+        "aged_admissions": 141,
+        "peak_global": 10,
+        "peak_teams": {
+          "finance": 4,
+          "analytics": 3,
+          "support": 3
+        },
+        "cap_violations": 0
+      }
+    },
+    {
+      "id": "B-n100",
+      "label": "Fleet admission: global and team caps",
+      "preset": "real-n100",
+      "window": {
+        "start_ms": 0,
+        "end_ms": 3000,
+        "run_ms": 8000,
+        "note": "calls whose first attempt started in [t0+start_ms, t0+end_ms), with all their events and database calls; metrics are of the whole run"
+      },
+      "condition": "B",
+      "run_id": "bench-B-n100-b3dd7f",
+      "started_at": "2026-12-21T21:58:58.656Z",
+      "clients": 100,
+      "servers": [
+        "s0",
+        "s1",
+        "s2"
+      ],
+      "source": "bench",
+      "measured": true,
+      "client_policy": {
+        "kind": "simulated",
+        "description": "simulated clients (no model) in a closed loop, retrying busy up to 3 times",
+        "duration_ms": 8000,
+        "max_retries": 3
+      },
+      "backend": {
+        "kind": "real",
+        "description": "Real backend, no injected delay (DuckDB in each server process, heavier queries)",
+        "delay_ms": 0
+      },
+      "setup": "Three gdm serve-http processes sharing Postgres state",
+      "fleet": {
+        "max_concurrent_queries": 10,
+        "teams": {
+          "finance": {
+            "max_concurrent_queries": 4
+          },
+          "analytics": {
+            "max_concurrent_queries": 3
+          },
+          "support": {
+            "max_concurrent_queries": 3
+          }
+        }
+      },
+      "run_json": "../../reports/fleet-bench/sample-real/B-n100/run.json",
+      "calls": "../../reports/fleet-bench/sample-real/B-n100/calls.jsonl",
+      "traces": [
+        "../../reports/fleet-bench/sample-real/B-n100/trace-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100/trace-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100/trace-s2.jsonl"
+      ],
+      "events": [
+        "../../reports/fleet-bench/sample-real/B-n100/events-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100/events-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100/events-s2.jsonl"
+      ],
+      "marks": [],
+      "metrics": {
+        "condition": "B",
+        "clients": 100,
+        "delay_ms": 0,
+        "duration_ms": 8000,
+        "calls": 1536,
+        "success_rate": 1,
+        "throughput_qps": 179.5,
+        "busy_attempt_rate": 0.029077117572692796,
+        "gave_up_busy": 0,
+        "errors": 0,
+        "queue_wait_p50": 258,
+        "queue_wait_p95": 896,
+        "queue_wait_max": 2007,
+        "exec_p50": 1,
+        "exec_p95": 80,
+        "completion_p50": 279,
+        "completion_p95": 1332,
+        "high_completion_p50": 829,
+        "high_completion_p95": 881,
+        "low_completion_p95": 2155,
+        "low_allowed": 1332,
+        "aged_admissions": 74,
+        "peak_global": 10,
+        "peak_teams": {
+          "finance": 4,
+          "analytics": 3,
+          "support": 3
+        },
+        "cap_violations": 0
+      }
+    },
+    {
+      "id": "B-n100-kill",
+      "label": "Fleet admission: global and team caps, one server killed at 5.001 s",
+      "preset": "real-n100",
+      "window": {
+        "start_ms": 4000,
+        "end_ms": 11500,
+        "run_ms": 15000,
+        "note": "calls whose first attempt started in [t0+start_ms, t0+end_ms), with all their events and database calls; metrics are of the whole run"
+      },
+      "condition": "B",
+      "run_id": "bench-B-n100-a533d1",
+      "started_at": "2026-12-21T21:59:28.603Z",
+      "clients": 100,
+      "servers": [
+        "s0",
+        "s1",
+        "s2"
+      ],
+      "source": "bench",
+      "measured": true,
+      "client_policy": {
+        "kind": "simulated",
+        "description": "simulated clients (no model) in a closed loop, retrying busy up to 3 times",
+        "duration_ms": 15000,
+        "max_retries": 3
+      },
+      "backend": {
+        "kind": "real",
+        "description": "Real backend, no injected delay (DuckDB in each server process, heavier queries)",
+        "delay_ms": 0
+      },
+      "setup": "Three gdm serve-http processes sharing Postgres state",
+      "fleet": {
+        "max_concurrent_queries": 10,
+        "teams": {
+          "finance": {
+            "max_concurrent_queries": 4
+          },
+          "analytics": {
+            "max_concurrent_queries": 3
+          },
+          "support": {
+            "max_concurrent_queries": 3
+          }
+        }
+      },
+      "run_json": "../../reports/fleet-bench/sample-real/B-n100-kill/run.json",
+      "calls": "../../reports/fleet-bench/sample-real/B-n100-kill/calls.jsonl",
+      "traces": [
+        "../../reports/fleet-bench/sample-real/B-n100-kill/trace-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100-kill/trace-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100-kill/trace-s2.jsonl"
+      ],
+      "events": [
+        "../../reports/fleet-bench/sample-real/B-n100-kill/events-s0.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100-kill/events-s1.jsonl",
+        "../../reports/fleet-bench/sample-real/B-n100-kill/events-s2.jsonl"
+      ],
+      "marks": [],
+      "metrics": {
+        "condition": "B",
+        "clients": 100,
+        "delay_ms": 0,
+        "duration_ms": 15000,
+        "calls": 2971,
+        "success_rate": 0.998653651969034,
+        "throughput_qps": 193.33333333333334,
+        "busy_attempt_rate": 0.018524644392987098,
+        "gave_up_busy": 4,
+        "errors": 0,
+        "queue_wait_p50": 150,
+        "queue_wait_p95": 860,
+        "queue_wait_max": 2009,
+        "exec_p50": 1,
+        "exec_p95": 69,
+        "completion_p50": 202,
+        "completion_p95": 947,
+        "high_completion_p50": 604,
+        "high_completion_p95": 1037,
+        "low_completion_p95": 927,
+        "low_allowed": 2632,
+        "aged_admissions": 106,
+        "peak_global": 10,
+        "peak_teams": {
+          "finance": 4,
+          "analytics": 3,
+          "support": 3
+        },
+        "cap_violations": 0,
+        "killed_at_ms": 5001,
+        "slots_reclaimed": 2,
+        "reclaimed_after_ms": 5872,
+        "throughput_before_kill": 181.95451137215696,
+        "recovered_after_ms": 1750
+      }
+    },
+    {
       "id": "A-n50",
       "label": "No fleet limit",
+      "preset": "delay-n50",
+      "window": null,
       "condition": "A",
       "run_id": "bench-A-n50-b5472b",
       "started_at": "2026-12-21T21:39:42.425Z",
@@ -56,7 +460,7 @@
       },
       "backend": {
         "kind": "delay",
-        "description": "delay backend: every database call takes 200 ms more (real DuckDB behind it)",
+        "description": "Delay backend: every database call takes 200 ms more (real DuckDB behind it)",
         "delay_ms": 200
       },
       "setup": "Three gdm serve-http processes sharing Postgres state",
@@ -105,6 +509,8 @@
     {
       "id": "C-n50",
       "label": "Fleet admission: caps and two priorities",
+      "preset": "delay-n50",
+      "window": null,
       "condition": "C",
       "run_id": "bench-C-n50-f4f7e0",
       "started_at": "2026-12-21T21:40:00.108Z",
@@ -124,7 +530,7 @@
       },
       "backend": {
         "kind": "delay",
-        "description": "delay backend: every database call takes 200 ms more (real DuckDB behind it)",
+        "description": "Delay backend: every database call takes 200 ms more (real DuckDB behind it)",
         "delay_ms": 200
       },
       "setup": "Three gdm serve-http processes sharing Postgres state",
@@ -190,6 +596,8 @@
     {
       "id": "B-n50",
       "label": "Fleet admission: global and team caps",
+      "preset": "delay-n50",
+      "window": null,
       "condition": "B",
       "run_id": "bench-B-n50-66598f",
       "started_at": "2026-12-21T21:39:50.938Z",
@@ -209,7 +617,7 @@
       },
       "backend": {
         "kind": "delay",
-        "description": "delay backend: every database call takes 200 ms more (real DuckDB behind it)",
+        "description": "Delay backend: every database call takes 200 ms more (real DuckDB behind it)",
         "delay_ms": 200
       },
       "setup": "Three gdm serve-http processes sharing Postgres state",
@@ -275,6 +683,8 @@
     {
       "id": "B-n50-kill",
       "label": "Fleet admission: global and team caps, one server killed at 4 s",
+      "preset": "delay-n50",
+      "window": null,
       "condition": "B",
       "run_id": "bench-B-n50-8f304e",
       "started_at": "2026-12-21T21:42:17.096Z",
@@ -294,7 +704,7 @@
       },
       "backend": {
         "kind": "delay",
-        "description": "delay backend: every database call takes 200 ms more (real DuckDB behind it)",
+        "description": "Delay backend: every database call takes 200 ms more (real DuckDB behind it)",
         "delay_ms": 200
       },
       "setup": "Three gdm serve-http processes sharing Postgres state",

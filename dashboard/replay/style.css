@@ -102,6 +102,10 @@ h1 { font-size: 19px; font-weight: 600; margin: 0 0 2px; letter-spacing: -0.01em
 .badge::before { content: "⚠ "; color: var(--waiting); }
 .badge.measured::before { content: "● "; color: var(--done); }
 .findings { margin-top: 2px; }
+.headline { margin: 0 0 2px; font-size: 13px; }
+.headline b { font-weight: 600; }
+.legend .preset { max-width: none; margin-right: 6px; color: var(--text); }
+.chart .mark.window_start, .chart .mark.window_end { stroke: var(--text-2); }
 .findings b { color: var(--text); font-weight: 600; }
 .icon-btn {
   border: 1px solid var(--border);
@@ -125,7 +129,7 @@ h1 { font-size: 19px; font-weight: 600; margin: 0 0 2px; letter-spacing: -0.01em
   padding: 12px 14px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 .side-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
@@ -142,8 +146,8 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
   max-width: 120px;
 }
 
-.row { display: grid; grid-template-columns: 176px 1fr; gap: 14px; align-items: center; }
-.grid { width: 176px; height: 176px; display: block; align-self: start; }
+.row { display: grid; grid-template-columns: 160px 1fr; gap: 14px; align-items: center; }
+.grid { width: 160px; height: 160px; display: block; align-self: start; }
 .s-idle { fill: var(--idle); }
 .s-waiting { fill: none; stroke: var(--waiting); stroke-width: 2.2px; }
 .s-running { fill: var(--running); }
@@ -165,7 +169,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 0; }
 .chart-key { display: inline-flex; align-items: center; gap: 5px; }
 .chart-key[hidden] { display: none; }
 .key-slots { stroke: var(--slots); stroke-width: 2; }
-.chart { width: 100%; height: 136px; display: block; overflow: visible; }
+.chart { width: 100%; height: 104px; display: block; overflow: visible; }
 .chart text { fill: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .chart .gridline { stroke: var(--grid); stroke-width: 1; }
 .chart .baseline { stroke: var(--axis); stroke-width: 1; }

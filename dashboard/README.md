@@ -4,20 +4,36 @@ The same burst of simulated clients against the shared database, with no fleet l
 fleet admission (right, [ADR 0014](../docs/adr/0014-fleet-admission.md)), animated side by side on one
 clock. It reads only the fleet event log (JSONL v1) and a manifest; it never talks to the database.
 
-![Replay of measured runs: no fleet limit vs fleet admission, N = 50](screenshots/measured-a-vs-c-light.png)
+![Replay of measured runs on the real backend: no fleet limit vs fleet admission, N = 100](screenshots/real-n100-a-vs-c-light.png)
+
+More screenshots (1280×720): [A-n100 vs C-n100 at the end, dark](screenshots/real-n100-a-vs-c-end-dark.png),
+[B-n100 vs B-n100-kill, light](screenshots/real-n100-b-kill-light.png) and
+[dark](screenshots/real-n100-b-kill-dark.png).
 
 By default the replay shows **measured** sample runs of the benchmark
 ([`reports/fleet-bench/`](../reports/fleet-bench/)): three `gdm serve-http` processes sharing Postgres
-state, 50 simulated clients, the delay backend (every database call 200 ms longer, real DuckDB behind it).
-Left A-n50 (no fleet section), right C-n50 (caps and two priorities); B-n50 and B-n50-kill (a server
-killed at 4 s) are in the run pickers.
+state, 100 simulated clients, the **real backend** (no injected delay). Left A-n100 (no fleet section),
+right C-n100 (caps and two priorities); B-n100 and B-n100-kill (a server killed during the run) are in
+the run pickers. The headline line gives each run's whole-run numbers from its `run.json` (calls,
+calls per second, database exec p95, peak queries at once against the cap, failures); nothing on the
+page is typed in by hand.
 
-**What it is and is not.** The clients are simulated fixed `query` calls, not LLM agents. With the delay
-backend a query takes the same time however many run at once, so the side without a limit is not slowed
-down; what the limit changes is how many queries reach the database at once (peak 50 vs 10). The page
-also lists the acceptance criteria the benchmark did **not** meet, read from its `summary.md`: in
-particular, priority did not shorten high-priority completion (C ≈ B). The C panel shows the same
-clients' p95 in B next to C's.
+The sample files are trimmed: each run keeps only the calls whose first attempt started in its
+`sample_window` (for example the first 3 s of an 8 s run, or 4–11.5 s of the 15 s kill run), with all
+their events and database calls. The caption, each panel's subtitle and the chart's dotted
+"Sample window" lines state the window; the tiles count only those calls, while the headline is the
+whole run.
+
+A second preset (the select at the left of the legend) replays the **delay-backend** runs at N = 50
+(A-n50 … B-n50-kill). With a fixed delay a query takes the same time however many run at once, so those
+runs show only how many queries reach the database at once; they hide the slowdown that the real
+backend shows, and the side without a limit looks faster there. The page says so under that preset.
+
+**What it is and is not.** The clients are simulated fixed `query` calls, not LLM agents. The page also
+lists the acceptance criteria the benchmark did **not** meet, read from its `summary.md`, and the same
+check for the runs on screen: priority did not shorten high-priority completion much (C vs B on the real
+backend at N = 100, whole runs: 837 vs 881 ms, 95 %, against a target of at most 50 %; at N = 50 on the
+delay backend 93 %). The C panel shows the same clients' p95 in B next to C's.
 
 The synthetic fixture ([`fixtures/synthetic/`](fixtures/synthetic/), made by a model in
 [`lib/sim.js`](lib/sim.js)) is only a fallback, and the live mode's simulator uses the same model; both
@@ -40,7 +56,8 @@ node dashboard/live/server.mjs
 
 Replay controls: play/pause (space), 1× / 4×, scrub (arrow keys step 0.5 s), and a run picker per side.
 URL parameters: `manifest`, `left`, `right`, `t` (seconds), `speed`, `play=1`, `theme=light|dark`.
-For example `replay/?left=C&right=C-kill&t=9` shows a server killed while holding slots.
+`preset=real-n100|delay-n50` picks the preset. For example `replay/?left=B-n100&right=B-n100-kill&t=7`
+shows a server killed while holding slots.
 
 To tail real servers' files instead of the simulator:
 
@@ -57,7 +74,7 @@ node dashboard/live/server.mjs --source files --manifest var/fleet/manifest.json
 | `lib/model.js` | events → per-client state, database concurrency, summary metrics |
 | `lib/sim.js`, `lib/manifest.js` | the seeded simulation and how a run is written to disk |
 | `lib/bench.js` | adapter: a benchmark sample run (run.json, calls, traces, events) → the replay's model |
-| `bench/build-manifest.mjs` | writes `runs/manifest.json` from `reports/fleet-bench/sample/` and checks the numbers against `run.json` |
+| `bench/build-manifest.mjs` | writes `runs/manifest.json` from `reports/fleet-bench/sample-real/` and `sample/` (one preset each) and checks the numbers against `run.json` |
 | `fixtures/generate.mjs` | writes `fixtures/synthetic/` (runs A, B, C, C-kill; seed 7): fallback only |
 | `fixtures/validate.mjs` | checks every line of every file a manifest lists |
 | `live/server.mjs` | static files, `/api/stream` (SSE), `/api/burst`, `/api/kill` |
@@ -109,19 +126,22 @@ The benchmark's files are read as they are (JSONL v1 unchanged); [`lib/bench.js`
   so condition A, which writes no events, is drawn from the same source as B and C;
 - calls, success, latency and the urgent clients: from `calls.jsonl` (exact);
 - queue waits, slots and reclaimed slots: from the events;
-- *which* client's call was running at a given moment is **matched**: neither `calls.jsonl` nor the events
-  carry the other's id, so each call is paired with a database interval of its team that lies inside it
-  (closest end first, then re-pairing so every call gets one). Counts per team are exact; which dot of a
-  team is blue at a moment can be off. In the sample every call was paired (920/920, 230/230, 228/228, 472/472).
+- *which* client's call was running at a given moment: in the real-backend sample every call and every
+  traced database call carries its `request_id`, so a call is paired **exactly** with its own database
+  calls (A-n100 222/222, C-n100 608/608, B-n100 603/603, B-n100-kill 1555/1555, all by `request_id`).
+  Older samples without ids (the delay-backend N = 50 runs) fall back to a heuristic: each call is paired
+  with a database interval of its team that lies inside it (closest end first, then re-pairing so every
+  call gets one). Counts per team are exact either way; with the heuristic, which dot of a team is blue
+  at a moment can be off.
 
 The builder recomputes calls, success rate, peak and p95 completion from the raw files and compares them
-with `run.json`; they agree, except that a p95 can differ by one rank (`run.json` takes index ⌊p·n⌋, the
+with `run.json` (for a trimmed run, the number of calls kept against `sample_window.kept`); they agree, except that a p95 can differ by one rank (`run.json` takes index ⌊p·n⌋, the
 dashboard nearest rank). The validator follows ADR 0014: `queued` may carry `FLEET_BUSY` / `TEAM_BUSY`,
 and `ts` may go back within a file (`finished` is written after the slot is freed, with the database end
 time), so only `seq` order is checked per file.
 
 For GitHub Pages, publish the repository root (the manifest in `dashboard/runs/` points at
-`../../reports/fleet-bench/sample/`). The live server serves `reports/fleet-bench/` for the same reason.
+`../../reports/fleet-bench/sample-real/` and `sample/`). The live server serves `reports/fleet-bench/` for the same reason.
 
 ## How the numbers are computed
 

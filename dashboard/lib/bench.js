@@ -41,6 +41,21 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
     });
   }
 
+  if (run.sample_window?.start_ms > 0) {
+    marks.push({
+      ts: new Date(t0 + run.sample_window.start_ms).toISOString(),
+      kind: "window_start",
+      label: "Sample window starts",
+    });
+  }
+  if (run.sample_window && run.sample_window.end_ms < run.duration) {
+    marks.push({
+      ts: new Date(t0 + run.sample_window.end_ms).toISOString(),
+      kind: "window_end",
+      label: "Sample window ends",
+    });
+  }
+
   // From the events: per-request admission timeline (queue waits, slots, reclaimed slots).
   const ev = events.length ? buildRun({ events, fleet, marks, startedAt: new Date(t0).toISOString() }) : null;
 
@@ -48,7 +63,7 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
   // (queries that ended before t0 are the servers' warm-up, not part of the run)
   const all = traces
     .flat()
-    .map((x) => ({ s: rel(x.s), e: rel(x.e), team: x.team ?? "(none)" }))
+    .map((x) => ({ s: rel(x.s), e: rel(x.e), team: x.team ?? "(none)", request_id: x.request_id ?? null }))
     .filter((x) => x.e >= 0);
   const db = steps(all);
   const teamSeries = {};
@@ -71,7 +86,30 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
     callIndex.set(c.c, k + 1);
     c.call = k;
   }
-  const pairs = pairCalls(ordered.filter((c) => c.d === "allow"), intervals);
+  // Exact pairing when the sample has it (calls.jsonl request_id, trace request_id): the call's final
+  // attempt's database calls, from the first start to the last end. Otherwise the heuristic below.
+  const traced = new Map();
+  for (const x of all) {
+    if (!x.request_id) continue;
+    const iv = traced.get(x.request_id);
+    if (iv) {
+      iv.s = Math.min(iv.s, x.s);
+      iv.e = Math.max(iv.e, x.e);
+    } else traced.set(x.request_id, { s: x.s, e: x.e, team: x.team });
+  }
+  const evStart = new Map();
+  if (ev) for (const r of ev.requests.values()) if (r.tStart !== null) evStart.set(r.id, { s: r.tStart, e: r.tEnd ?? r.tStart, team: r.team });
+  const exact = new Map();
+  for (const c of ordered) {
+    if (c.d !== "allow" || !c.request_id) continue;
+    const iv = traced.get(c.request_id) ?? evStart.get(c.request_id);
+    if (iv) exact.set(c, iv);
+  }
+  const pairs = pairCalls(
+    ordered.filter((c) => c.d === "allow" && !exact.has(c)),
+    intervals.filter((iv) => !iv.request_id || !exact.size),
+  );
+  for (const [c, iv] of exact) pairs.set(c, iv);
   for (const c of ordered) {
     const ok = c.d === "allow";
     const iv = pairs.get(c) ?? null;
@@ -137,7 +175,7 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
     slots,
     deadHeld,
     attemptStats: { queueWait, exec, admission: !!ev },
-    matching: { matched, of: toMatch },
+    matching: { matched, of: toMatch, exact: exact.size },
   };
 }
 

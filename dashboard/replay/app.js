@@ -173,9 +173,49 @@ function makeSide(key) {
   return side;
 }
 
+function presetRuns() {
+  const p = currentPreset();
+  return p ? state.manifest.runs.filter((r) => p.runs.includes(r.id)) : state.manifest.runs;
+}
+
+function currentPreset() {
+  const ps = state.manifest?.presets ?? [];
+  return ps.find((p) => p.id === state.preset) ?? ps[0] ?? null;
+}
+
+function fillPresets() {
+  const sel = $("#preset");
+  const ps = state.manifest.presets ?? [];
+  sel.hidden = LIVE || ps.length < 2;
+  sel.replaceChildren(
+    ...ps.map((p) => {
+      const o = document.createElement("option");
+      o.value = p.id;
+      o.textContent = p.label;
+      return o;
+    }),
+  );
+  if (currentPreset()) sel.value = currentPreset().id;
+}
+
+$("#preset").addEventListener("change", async (e) => {
+  state.preset = e.target.value;
+  const p = currentPreset();
+  fillSelect(state.sides.left);
+  fillSelect(state.sides.right);
+  await Promise.all([setSideRun(state.sides.left, p.pair[0]), setSideRun(state.sides.right, p.pair[1])]);
+  state.t = 0;
+  const u = new URL(location.href);
+  u.searchParams.set("preset", p.id);
+  u.searchParams.delete("left");
+  u.searchParams.delete("right");
+  history.replaceState(null, "", u);
+  render(true);
+});
+
 function fillSelect(side) {
   side.select.replaceChildren(
-    ...state.manifest.runs.map((r) => {
+    ...presetRuns().map((r) => {
       const o = document.createElement("option");
       o.value = r.id;
       o.textContent = r.id;
@@ -183,7 +223,7 @@ function fillSelect(side) {
       return o;
     }),
   );
-  side.select.hidden = LIVE || state.manifest.runs.length < 2;
+  side.select.hidden = LIVE || presetRuns().length < 2;
 }
 
 async function setSideRun(side, id) {
@@ -212,7 +252,11 @@ function describeSide(side) {
   const e = side.run.entry;
   const caps = sideCaps(side);
   side.title.textContent = e.label;
-  const dur = e.client_policy?.duration_ms ? ` · ${e.client_policy.duration_ms / 1000} s` : "";
+  const dur = e.window
+    ? ` · ${windowText(e.window)}`
+    : e.client_policy?.duration_ms
+      ? ` · ${e.client_policy.duration_ms / 1000} s`
+      : "";
   const who = `${e.clients} clients · ${e.servers.length} servers${dur}`;
   side.sub.textContent = caps.enforced
     ? `${who} · cap ${caps.cap} (${teamCapText(caps.teamCaps)})`
@@ -228,7 +272,7 @@ function buildDots(side) {
   // as many rows as the clients need (50 clients: 5 rows), so the panel does not hold empty space
   const rows = Math.max(1, Math.ceil(shown.length / 10));
   side.grid.setAttribute("viewBox", `0 0 200 ${rows * 20}`);
-  side.grid.style.height = `${(rows * 20 * 176) / 200}px`;
+  side.grid.style.height = `${(rows * 20 * 160) / 200}px`;
   side.dots = shown.map((id, i) => {
     const col = i % 10;
     const row = Math.floor(i / 10);
@@ -310,7 +354,7 @@ function el(tag, attrs = {}, parent) {
 function drawChart(side, sc) {
   const svg = side.chart;
   const W = Math.max(200, svg.clientWidth || 560);
-  const H = 136;
+  const H = 104;
   const padL = 30;
   const padR = 8;
   const padT = 6;
@@ -327,6 +371,8 @@ function drawChart(side, sc) {
   else if (sc.yMax >= 20) ticksY.push(Math.round(sc.yMax / 2));
   for (const v of ticksY) {
     el("line", { x1: padL, x2: W - padR, y1: y(v), y2: y(v), class: v === 0 ? "baseline" : "gridline" }, svg);
+    // the top label gives way to the cap label when the two would overlap
+    if (v === sc.yMax && ticksY.length > 2 && Math.abs(y(v) - y(ticksY[2])) < 16) continue;
     el("text", { x: padL - 6, y: y(v) + 4, "text-anchor": "end" }, svg).textContent = v;
   }
   const stepS = sc.T > 40000 ? 10 : sc.T > 16000 ? 5 : sc.T > 6000 ? 2 : 1;
@@ -363,8 +409,11 @@ function drawChart(side, sc) {
   // marks (a server killed)
   for (const mk of m.marks ?? []) {
     const t = Date.parse(mk.ts) - m.t0;
-    el("line", { x1: x(t), x2: x(t), y1: padT, y2: H - padB, class: "mark" }, svg);
-    el("text", { x: x(t) + 4, y: padT + 10 }, svg).textContent = mk.label ?? mk.kind;
+    el("line", { x1: x(t), x2: x(t), y1: padT, y2: H - padB, class: `mark ${mk.kind}` }, svg);
+    // window marks label to their left (outside the window) when there is room
+    const label = mk.label ?? mk.kind;
+    const left = mk.kind.startsWith("window_") && x(t) - 4 - label.length * 6 > padL;
+    el("text", { x: x(t) + (left ? -4 : 4), y: padT + 10, "text-anchor": left ? "end" : "start" }, svg).textContent = label;
   }
   side.chartKey.hidden = !showSlots;
   const cursor = el("line", { x1: x(0), x2: x(0), y1: padT, y2: H - padB, class: "cursor" }, svg);
@@ -481,8 +530,9 @@ function updateTiles(side, t) {
   const caps = sideCaps(side);
   const s = summarize(m, t, caps);
   const T = side.tiles;
-  T.ok.innerHTML = `${s.ok} <small>of ${s.issued}</small>`;
-  T.okSub.textContent = s.successRate === null ? "no call finished yet" : `${pct(s.successRate)} of finished calls`;
+  T.ok.innerHTML = `${s.ok} <small>of ${s.issued} started</small>`;
+  T.okSub.textContent =
+    s.successRate === null ? "no call finished yet" : `${(s.ok / Math.max(0.001, (Math.min(t, m.duration) - (side.run.entry?.window?.start_ms ?? 0)) / 1000)).toFixed(0)}/s · ${pct(s.successRate)} succeeded`;
   T.fail.textContent = s.failed;
   const parts = [];
   if (s.failedBy.error) parts.push(`${s.failedBy.error} query timeout or error`);
@@ -495,8 +545,8 @@ function updateTiles(side, t) {
   else if (s.overCap)
     T.peakSub.innerHTML = `<span class="bad">▲ ${(s.peak / caps.cap).toFixed(1)}× the ${caps.enforced ? "" : "proposed "}cap</span>`;
   else T.peakSub.innerHTML = `<span class="good">✓ never above the cap</span>`;
-  T.lat.textContent = fmtS(s.latencyP95);
-  T.latSub.textContent = s.latencyP50 === null ? "first request to success" : `p50 ${fmtS(s.latencyP50)} · incl. waits, retries`;
+  T.lat.textContent = fmtS(s.execP95);
+  T.latSub.textContent = s.execP50 === null ? "time inside the database" : `p50 ${fmtS(s.execP50)} · DB time only`;
 
   // "Urgent" clients are the ones registered high priority; priority only applies in condition C.
   const prio = side.run.entry.condition === "C" || (!side.run.bench && s.high.calls > 0);
@@ -505,14 +555,18 @@ function updateTiles(side, t) {
       ? `${prio ? "High priority" : "Urgent clients (no priority here)"} p95 <b>${fmtS(s.high.latencyP95)}</b>, others ${fmtS(s.others.latencyP95)}`
       : "No high-priority calls";
   const e = side.run.entry;
-  const b = e.condition === "C" && (state.manifest.runs ?? []).find((r) => r.condition === "B" && !/kill/.test(r.id) && r.clients === e.clients && r.metrics);
-  if (b && s.high.calls > 0)
-    hi += `; the same clients in ${esc(b.id)} (no priority): ${fmtS(b.metrics.high_completion_p95)}`;
+  const b =
+    e.condition === "C" &&
+    (state.manifest.runs ?? []).find(
+      (r) => r.condition === "B" && !/kill/.test(r.id) && r.clients === e.clients && r.preset === e.preset && r.metrics,
+    );
+  if (b && s.high.calls > 0 && e.metrics)
+    hi += `; whole runs: ${fmtS(e.metrics.high_completion_p95)} here vs ${fmtS(b.metrics.high_completion_p95)} for the same clients in ${esc(b.id)} (no priority)`;
   const qw = s.queueWaitP50 === null ? "no admission queue" : `<b>${fmtS(s.queueWaitP50)} / ${fmtS(s.queueWaitP95)}</b>`;
   const inv = side.run.invalid ? ` · <span class="warn">${side.run.invalid} invalid lines skipped</span>` : "";
-  const teamNote = caps.enforced ? "" : " · *proposed team caps, not enforced; pale bar = highest so far";
+  const teamNote = caps.enforced ? "" : " · *proposed caps, not enforced; pale bar = peak";
   side.details.innerHTML =
-    `Queue wait p50/p95 ${qw} · exec p50/p95 <b>${fmtS(s.execP50)} / ${fmtS(s.execP95)}</b> · ${hi}${teamNote}${inv}`;
+    `Call latency p95 <b>${fmtS(s.latencyP95)}</b> (incl. waits, retries) · queue wait p50/p95 ${qw} · ${hi}${teamNote}${inv}`;
 }
 
 function layout() {
@@ -533,6 +587,12 @@ function layout() {
   render(true);
 }
 
+/** "first 3 s of 8 s" or "4–11.5 s of 15 s", from run.json's sample_window. */
+function windowText(w) {
+  const s = (ms) => `${ms / 1000}`;
+  return w.start_ms > 0 ? `${s(w.start_ms)}–${s(w.end_ms)} s of ${s(w.run_ms)} s` : `first ${s(w.end_ms)} s of ${s(w.run_ms)} s`;
+}
+
 function captions() {
   const m = state.manifest;
   if (!m) return;
@@ -546,13 +606,17 @@ function captions() {
   const setups = [...new Set(entries.map((e) => e.setup).filter(Boolean))];
   const measured = entries.length > 0 && entries.every((e) => e.measured);
   let text = "Each dot is a simulated client, not an LLM agent. ";
-  if (same) text += measured ? "Two separate runs with the same setup and N. " : "Both sides replay the same burst. ";
-  if (setups.length) text += `${setups.join("; ")}. `;
+  if (same) text += measured ? "Two separate runs, same setup and N" : "Both sides replay the same burst";
+  text += setups.length ? `: ${setups.join("; ")}. ` : ". ";
   if (policies.length) text += `Clients: ${policies.join("; ")}. `;
   if (backends.length) text += `Database: ${backends.join("; ")}. `;
-  if (measured && entries.some((e) => e.backend?.kind === "delay"))
-    text += "A fixed delay does not grow with load, so the side without a limit is not slowed down; the limit changes how many queries reach the database at once.";
+  const windows = [...new Set(entries.filter((e) => e.window).map((e) => windowText(e.window)))];
+  if (windows.length)
+    text += `Replay and tiles: calls first tried in the sample window (${windows.join("; ")}; run.json). `;
+  const preset = currentPreset();
+  if (measured && preset?.note) text += preset.note;
   $("#caption").textContent = text;
+  headline(entries);
   const badge = $("#badge");
   badge.hidden = !m.synthetic && !LIVE && !m.badge;
   badge.classList.toggle("measured", !m.synthetic && !LIVE);
@@ -562,11 +626,39 @@ function captions() {
   badge.title = m.note ?? "";
   const f = $("#findings");
   const findings = m.findings ?? [];
-  f.hidden = !findings.length;
-  f.innerHTML = findings.length
-    ? `<b>Not met in the benchmark</b> (${esc(m.findings_source ?? "results")}): ` +
-      findings.map((x) => `${esc(x.criterion)}: measured ${esc(x.measured)}`).join("; ") + "."
-    : "";
+  const pf = (m.preset_findings ?? []).filter((x) => x.preset === preset?.id);
+  f.hidden = !findings.length && !pf.length;
+  f.innerHTML =
+    (findings.length
+      ? `<b>Not met in the benchmark</b> (${esc(m.findings_source ?? "results")}): ` +
+        findings.map((x) => `${esc(x.criterion)}: measured ${esc(x.measured)}`).join("; ") + ". "
+      : "") +
+    pf.map((x) => `<b>These runs:</b> ${esc(x.criterion)}: ${esc(x.measured)}, ${x.met ? "met" : "not met"}.`).join(" ");
+}
+
+/** The whole-run numbers of the two runs on screen, from their run.json (not the trimmed sample). */
+function headline(entries) {
+  const h = $("#headline");
+  const [a, b] = entries;
+  if (entries.length !== 2 || !a.metrics || !b.metrics || a.clients !== b.clients) {
+    h.hidden = true;
+    return;
+  }
+  const name = (e) => (e.condition === "A" ? "Without a limit" : `With fleet admission (${e.id})`);
+  const n = (x) => Number(x).toLocaleString("en-US");
+  const one = (e) => {
+    const m = e.metrics;
+    const busy = m.gave_up_busy ?? 0;
+    const cap = e.fleet?.max_concurrent_queries;
+    return (
+      `${name(e)}: <b>${n(m.calls)} calls</b> (${n(Math.round(m.throughput_qps))}/s), ` +
+      `database exec p95 <b>${fmtS(m.exec_p95)}</b>, peak <b>${m.peak_global}</b> at once${cap ? ` (cap ${cap})` : ""}, ` +
+      `${m.errors ?? 0} timed out or failed${busy ? `, ${busy} gave up after busy retries` : ""}`
+    );
+  };
+  const secs = [...new Set(entries.map((e) => e.client_policy?.duration_ms / 1000))].join(" / ");
+  h.hidden = false;
+  h.innerHTML = `Whole ${secs} s runs, ${a.clients} clients each (run.json). ${one(a)}. ${one(b)}.`;
 }
 
 function render(force = false) {
@@ -730,7 +822,9 @@ async function main() {
     console.error(e);
     return;
   }
-  const [dl, dr] = state.manifest.default_pair ?? [state.manifest.runs[0]?.id, state.manifest.runs[1]?.id];
+  state.preset = params.get("preset") ?? state.manifest.presets?.[0]?.id ?? null;
+  const [dl, dr] = currentPreset()?.pair ?? state.manifest.default_pair ?? [state.manifest.runs[0]?.id, state.manifest.runs[1]?.id];
+  fillPresets();
   fillSelect(state.sides.left);
   fillSelect(state.sides.right);
   await Promise.all([

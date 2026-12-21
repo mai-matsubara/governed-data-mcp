@@ -2,14 +2,17 @@
 // Build the replay's manifest from benchmark sample runs (reports/fleet-bench/sample/<run>/), and check
 // that what the dashboard computes from the raw files agrees with the metrics the benchmark wrote.
 //
-//   node dashboard/bench/build-manifest.mjs [--sample reports/fleet-bench/sample] [--out dashboard/runs/manifest.json]
+//   node dashboard/bench/build-manifest.mjs [--out dashboard/runs/manifest.json]
+//
+// Reads reports/fleet-bench/sample-real/ (real backend, N = 100: the default preset) and
+// reports/fleet-bench/sample/ (delay backend, N = 50: a secondary preset), whichever exist.
 //
 // The manifest points at the sample files where they are (paths relative to the manifest); nothing is
 // copied. The setup sentence and the acceptance criteria that were not met are read from the
 // benchmark's summary.md next to the sample folder, so the page states them as the benchmark does.
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { benchRun } from "../lib/bench.js";
 import { MANIFEST_FORMAT } from "../lib/manifest.js";
@@ -21,16 +24,34 @@ const repo = resolve(here, "..", "..");
 const args = Object.fromEntries(
   process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []),
 );
-const sample = resolve(args.sample ?? join(repo, "reports", "fleet-bench", "sample"));
+const bench = join(repo, "reports", "fleet-bench");
 const out = resolve(args.out ?? join(repo, "dashboard", "runs", "manifest.json"));
-const summaryPath = join(dirname(sample), "summary.md");
+const summaryPath = join(bench, "summary.md");
+const PRESETS = [
+  {
+    id: "real-n100",
+    dir: "sample-real",
+    label: "Real backend, N = 100",
+    pair: ["A-n100", "C-n100"],
+    note: null,
+  },
+  {
+    id: "delay-n50",
+    dir: "sample",
+    label: "Delay backend, N = 50",
+    pair: ["A-n50", "C-n50"],
+    note:
+      "This preset shows only how many queries reach the database at once: with a fixed delay a query takes the same time " +
+      "however many run, so it hides the slowdown that the real-backend runs show, and the side without a limit looks faster.",
+  },
+].filter((p) => existsSync(join(bench, p.dir)));
 
 const LABELS = {
   A: "No fleet limit",
   B: "Fleet admission: global and team caps",
   C: "Fleet admission: caps and two priorities",
 };
-const ORDER = ["A-n50", "C-n50", "B-n50", "B-n50-kill"];
+const ORDER = ["A-n100", "C-n100", "B-n100", "B-n100-kill", "A-n50", "C-n50", "B-n50", "B-n50-kill"];
 
 const jsonl = (p) =>
   readFileSync(p, "utf8")
@@ -41,6 +62,10 @@ const jsonl = (p) =>
 // ---- what the benchmark says about itself (summary.md) ----
 const summary = existsSync(summaryPath) ? readFileSync(summaryPath, "utf8") : "";
 const setupLine = summary.split("\n").find((l) => /processes sharing/.test(l)) ?? "";
+// backend descriptions, as the summary's section headings word them
+const heading = (re) => summary.split("\n").find((l) => l.startsWith("## ") && re.test(l))?.slice(3).trim() ?? null;
+const realBackend = heading(/^## Real backend/);
+const delayBackend = heading(/^## Delay backend/);
 const setup = setupLine.split(";")[0].replace(/`/g, "").trim(); // "Three gdm serve-http processes sharing Postgres state"
 const retries = Number(summary.match(/retrying `?busy`? up to (\d+) times/)?.[1] ?? NaN);
 const findings = [];
@@ -50,16 +75,21 @@ for (const line of summary.split("\n")) {
 }
 
 // ---- runs ----
-const dirs = readdirSync(sample, { withFileTypes: true })
-  .filter((d) => d.isDirectory() && existsSync(join(sample, d.name, "run.json")))
-  .map((d) => d.name)
-  .sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99) || a.localeCompare(b));
+const dirs = [];
+for (const p of PRESETS) {
+  const sample = join(bench, p.dir);
+  const names = readdirSync(sample, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && existsSync(join(sample, d.name, "run.json")))
+    .map((d) => d.name)
+    .sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99) || a.localeCompare(b));
+  p.runs = names;
+  for (const name of names) dirs.push({ name, dir: join(sample, name), preset: p.id });
+}
 
 const manifestDir = dirname(out);
 const runs = [];
 let problems = 0;
-for (const name of dirs) {
-  const dir = join(sample, name);
+for (const { name, dir, preset } of dirs) {
   const run = JSON.parse(readFileSync(join(dir, "run.json"), "utf8"));
   const files = readdirSync(dir);
   const traces = files.filter((f) => /^trace-s\d+\.jsonl$/.test(f)).sort();
@@ -87,17 +117,22 @@ for (const name of dirs) {
   const model = benchRun({ run, calls: jsonl(join(dir, "calls.jsonl")), traces: traces.map((f) => jsonl(join(dir, f))), events: evs, fleet });
   const s = summarize(model);
   const m = run.metrics;
-  const checks = [
-    ["calls", s.issued, m.calls],
-    ["success", s.successRate, m.success_rate],
-    ["peak", s.peak, m.peak_global],
-    ["completion p95", s.latencyP95, m.completion_p95],
-    ["high completion p95", s.high.latencyP95, m.high_completion_p95],
-  ];
+  const w = run.sample_window;
+  // A trimmed sample keeps only the calls that started in the window; run.json's metrics are of the whole
+  // run, so then only the kept count can be compared.
+  const checks = w
+    ? [["calls kept", s.issued, w.kept?.calls]]
+    : [
+        ["calls", s.issued, m.calls],
+        ["success", s.successRate, m.success_rate],
+        ["peak", s.peak, m.peak_global],
+        ["completion p95", s.latencyP95, m.completion_p95],
+        ["high completion p95", s.high.latencyP95, m.high_completion_p95],
+      ];
   const off = checks.filter(([, a, b]) => b !== undefined && b !== null && a !== b);
   console.log(
     `${name}: ${checks.map(([k, a, b]) => `${k} ${a}${a === b ? "" : ` (run.json ${b})`}`).join(", ")}; ` +
-      `calls paired with a database interval ${model.matching.matched}/${model.matching.of}`,
+      `calls paired with a database interval ${model.matching.matched}/${model.matching.of} (${model.matching.exact} by request_id)`,
   );
   // run.json's percentiles take index floor(p·n); the dashboard uses nearest rank, so a p95 can differ by one rank
   if (off.length) console.warn(`  differs from run.json: ${off.map(([k]) => k).join(", ")}`);
@@ -107,6 +142,8 @@ for (const name of dirs) {
   runs.push({
     id: name,
     label: `${LABELS[run.c] ?? run.c}${run.kill ? `, one server killed at ${killedAt} s` : ""}`,
+    preset,
+    window: w ? { start_ms: w.start_ms, end_ms: w.end_ms, run_ms: run.duration, note: w.note } : null,
     condition: run.c,
     run_id: run.run_id,
     started_at: new Date(run.t0).toISOString(),
@@ -123,8 +160,8 @@ for (const name of dirs) {
     backend: {
       kind: run.delay ? "delay" : "real",
       description: run.delay
-        ? `delay backend: every database call takes ${run.delay} ms more (real DuckDB behind it)`
-        : "real backend, no injected delay",
+        ? (delayBackend ?? `Delay backend: every database call takes ${run.delay} ms more`)
+        : (realBackend ?? "Real backend, no injected delay"),
       delay_ms: run.delay ?? 0,
     },
     setup,
@@ -138,24 +175,37 @@ for (const name of dirs) {
   });
 }
 
-const n = [...new Set(runs.map((r) => r.clients))];
 const servers = Math.max(...runs.map((r) => r.servers.length));
-const delays = [...new Set(runs.map((r) => r.backend.delay_ms))];
+// The priority criterion (high-priority completion p95, C vs B, <= 50 %), checked again on each preset's
+// own single runs, so the page can say what these runs show rather than only the acceptance runs.
+const presetFindings = [];
+for (const p of PRESETS) {
+  const c = runs.find((r) => r.preset === p.id && r.condition === "C" && !/kill/.test(r.id));
+  const b = runs.find((r) => r.preset === p.id && r.condition === "B" && !/kill/.test(r.id));
+  const hc = c?.metrics?.high_completion_p95;
+  const hb = b?.metrics?.high_completion_p95;
+  if (!hc || !hb) continue;
+  const ratio = Math.round((hc / hb) * 100);
+  presetFindings.push({
+    preset: p.id,
+    criterion: `high-priority completion p95, ${c.id} vs ${b.id} (one run each, whole run): ≤ 50 %`,
+    measured: `${hc} vs ${hb} ms (${ratio} %)`,
+    met: ratio <= 50,
+  });
+}
+
 const manifest = {
   format: MANIFEST_FORMAT,
   title: "The same burst, with and without fleet admission",
   synthetic: false,
-  badge: `Measured: ${servers} local server processes, shared Postgres state, N = ${n.join(" / ")}`,
-  note:
-    `${setup}. Sample runs from ${relative(repo, sample)}, written by server/bench/fleet.ts. ` +
-    (delays.every((d) => d > 0)
-      ? `With the delay backend every database call takes the same extra ${delays.join("/")} ms however many run at once, ` +
-        "so the run without a limit is not slowed down by its load; what the limit changes here is how many queries reach the database at once."
-      : ""),
+  badge: `Measured: ${servers} local server processes, shared Postgres state`,
+  note: `${setup}. Sample runs from ${relative(repo, bench)}/, written by server/bench/fleet.ts.`,
   findings_source: relative(repo, summaryPath),
   findings,
+  preset_findings: presetFindings,
   reference_fleet: runs.find((r) => r.fleet)?.fleet ?? null,
-  default_pair: ["A-n50", "C-n50"].filter((id) => runs.some((r) => r.id === id)),
+  presets: PRESETS.map(({ id, label, pair, note, runs: ids }) => ({ id, label, pair, note, runs: ids })),
+  default_pair: PRESETS[0]?.pair ?? [],
   runs,
 };
 mkdirSync(manifestDir, { recursive: true });
