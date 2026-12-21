@@ -1,0 +1,50 @@
+{
+  "run_id": "bench-B-n50-66598f",
+  "c": "B",
+  "n": 50,
+  "duration": 4000,
+  "delay": 200,
+  "kill": false,
+  "t0": 1797889190938,
+  "deadline": 1797889194938,
+  "killedAt": null,
+  "caps": {
+    "global": 10,
+    "teams": {
+      "finance": 4,
+      "analytics": 3,
+      "support": 3
+    }
+  },
+  "metrics": {
+    "condition": "B",
+    "clients": 50,
+    "delay_ms": 200,
+    "duration_ms": 4000,
+    "calls": 228,
+    "success_rate": 1,
+    "throughput_qps": 44.5,
+    "busy_attempt_rate": 0,
+    "gave_up_busy": 0,
+    "errors": 0,
+    "queue_wait_p50": 851,
+    "queue_wait_p95": 901,
+    "queue_wait_max": 942,
+    "exec_p50": 201,
+    "exec_p95": 205,
+    "completion_p50": 1068,
+    "completion_p95": 1123,
+    "high_completion_p50": 1067,
+    "high_completion_p95": 1180,
+    "low_completion_p95": 1119,
+    "low_allowed": 182,
+    "aged_admissions": 0,
+    "peak_global": 10,
+    "peak_teams": {
+      "finance": 4,
+      "analytics": 3,
+      "support": 3
+    },
+    "cap_violations": 0
+  }
+}

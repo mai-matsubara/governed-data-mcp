@@ -148,6 +148,8 @@ export interface FleetTx {
   waiters(): Promise<Waiter[]>;
   slots(): Promise<{ id: string; team: string | null }[]>;
   addSlots(slots: Slot[]): Promise<void>;
+  /** Tells the other servers that slots were freed (delivered when the transaction commits). */
+  notify(): Promise<void>;
 }
 
 export type Fields = Partial<Record<"approved_by" | "decided_at" | "executed_at", string>>;
@@ -205,6 +207,11 @@ export interface Store {
   payments(): Promise<Payment[]>;
   /** The outbox row of one request, if it has one. */
   payment(requestId: string): Promise<Payment | null>;
+  /**
+   * Calls `cb` when another server freed slots (Postgres LISTEN/NOTIFY). Absent where there is no
+   * such channel (SQLite): waiters then only poll. Returns the unsubscribe.
+   */
+  onFleetChange?(cb: () => void): Promise<() => Promise<void>>;
   close(): Promise<void>;
 }
 

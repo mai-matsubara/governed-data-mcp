@@ -1,6 +1,7 @@
 # ADR 0014: Admission to the shared database, for the whole fleet of agents
 
-Status: **Proposed**. The problem is reproduced (below); nothing of the decision is built yet.
+Status: **Accepted** (2026-12-21). Proposed with the problem reproduced and the acceptance criteria fixed; then
+built and measured. What changed on the way is under [Deviations](#deviations-from-the-proposal).
 
 ## Context
 
@@ -17,7 +18,7 @@ The only limit that exists today is accidental: the Postgres data backend opens 
 (`pg.ts`), so N servers allow 8·N queries at once and queue the rest in memory with no timeout. The DuckDB
 backend has no limit at all.
 
-**Reproduced on the current code**
+**Reproduced on the code before this ADR**
 ([`server/test/fleet-admission.test.ts`](../../server/test/fleet-admission.test.ts)). 60 people, 20 per team,
 each through one of nine registered agents (three per team), send one `query` each, at once. The database is a
 stand-in that takes 200 ms per query and counts how many run at the same time
@@ -31,11 +32,13 @@ share one database.
 | 3 servers, shared Postgres state | 60 | 60 | 1 of 200 | **60** | 20 / 20 / 20 |
 | proposed cap | | | | 10 | 4 / 3 / 3 |
 
-Every query reaches the database at once; the daily quotas never see it. The cap checks in that file are
-`it.fails` (expected to fail) so CI stays green; they turn red once admission holds the caps, and then become
-plain `it`. Three servers on one SQLite file cannot run in one test process (a second connection's
-`BEGIN IMMEDIATE` blocks the event loop the first needs to commit); that setup is measured with real server
-processes in stage 2, as in `multi-server.test.ts`.
+Every query reaches the database at once; the daily quotas never see it. The cap checks were first committed as
+`it.fails` (expected to fail), so CI stayed green; with admission they are plain `it` and pass: peak 10, per team
+4 / 3 / 3, in all three setups, while the same file still measures the burst without admission (60 at once).
+Three servers on one SQLite file cannot run in one test process (a second connection's `BEGIN IMMEDIATE` blocks
+the event loop the first needs to commit); that setup and shared Postgres are checked with six real `gdm serve`
+processes in [`server/test/fleet-processes.test.ts`](../../server/test/fleet-processes.test.ts), counting from
+timings each process writes itself: peak 10, per team 4 / 3 / 3, on both.
 
 ## Decision
 
@@ -52,7 +55,7 @@ They answer different questions and fail differently, so neither is expressed th
 
 ### Configuration
 
-In `policy/policy.yaml` (stage 2; the schema is strict, so the section is added with the code that reads it):
+In [`policy/policy.yaml`](../../policy/policy.yaml):
 
 ```yaml
 fleet:
@@ -73,6 +76,8 @@ agents:
     priority: high                  # high | low; default low
   analytics-agent:
     team: analytics
+  finance-reporting:                # new: refund totals only, for the finance approver role
+    team: finance
 ```
 
 - **Team and priority come from the agent's registration**, which is policy, read at startup. Not from tool
@@ -107,8 +112,11 @@ query(p, sql)
   backstop is decremented in the same transaction. Only admitted calls and policy denials count, as today.
 - **No transaction is held while waiting.** The quota transaction commits before the wait; each attempt to take a
   slot is its own short transaction; the data connection (Postgres pool) is taken only after the slot.
-- Server-authored lookups (the order lookup of `request_action` / `execute_action`) are point reads by key and
-  stay outside admission in this version.
+- **The Postgres data pool** was the accidental limit (8 connections per server, waiting without end). It is now at
+  least the fleet cap, since one server may hold every slot, and waiting for a connection is bounded by the query
+  timeout. Admission, not the pool, decides who waits.
+- Server-authored lookups (the order lookup of `request_action` / `execute_action`) are single reads by key and
+  stay outside admission.
 
 ### When the database is full
 
@@ -135,10 +143,13 @@ caps: SQLite by default (one machine, several processes on one file), Postgres w
   checks that no waiter ranks ahead of this one (next section), and inserts the slot. Release deletes it by id.
 - **Backstop**: as `quota_locks.reserved <= call_limit` in ADR 0011, the acquire also re-counts after the insert and
   rolls back if a cap would be exceeded, so a bug in the ranking cannot let a slot through.
-- **Waiting is polling, kept cheap.** Within one server, waiters queue in memory and are woken when a local slot is
-  released; only the oldest local waiter per team and priority polls the shared state (every 25–50 ms, jittered).
-  The poll load on the state database is therefore bounded by servers × teams × 2, not by the number of waiting
-  calls. LISTEN/NOTIFY would cut latency further; it is not needed to hold the caps.
+- **One admission loop per server.** A server does not poll per waiting call: one transaction (a "tick")
+  registers its new waiters, frees the slots it released, renews leases when due, removes expired slots, ranks every
+  waiter of the fleet and takes the slots its own waiters won. It ticks when a call arrives or finishes, while it has
+  waiters, and every lease/3 while it runs queries; ticks that arrive during one coalesce. The load on the state
+  database grows with the number of servers, not with the number of waiting calls.
+- **Waking other servers.** On Postgres a tick that freed slots sends `NOTIFY`, and the other servers' waiters tick
+  at once; polling (100–150 ms) is the fallback. SQLite has no such channel; waiters poll every 25–50 ms.
 
 ### Two priorities
 
@@ -161,10 +172,12 @@ The risk is a slot reclaimed while its query still runs (the server froze, or lo
 data database): the cap is then exceeded by that query. Decided fail-safe:
 
 1. **The lease outlives the query.** `lease_ms` must be larger than the data backend's query timeout (5 s;
-   Postgres enforces it itself with `statement_timeout`), checked when the policy loads. A query whose server froze
+   Postgres enforces it itself with `statement_timeout`), checked when the server starts. A query whose server froze
    is killed by the database before its slot can be reclaimed.
-2. **No renewal, no query.** If a renewal fails, or finds the slot gone, the server cancels the query (DuckDB
-   `interrupt`, Postgres cancel) and returns `busy`. A server never keeps running work it cannot show a slot for.
+2. **No slot, no answer.** If a renewal finds the slot gone, the call ends at once as `busy` (`LEASE_LOST`). The
+   query itself is not cancelled (the backend interface has no cancel); it ends at the timeout, which the lease
+   outlives. This is the guarantee; the early answer only stops a client from waiting for a result whose slot is
+   gone.
 
 Left: with the in-process DuckDB backend the timeout timer runs on the server's own event loop, so a frozen
 process does not cancel its query. There the "database" is each server's own memory, not a shared one, so a
@@ -173,8 +186,9 @@ fleet cap protects mainly the shared Postgres backend.
 ### Event log
 
 One JSON line per state change, for the benchmark and a later dashboard (a live view, and a replay). Written by
-each server to its own file (`GDM_FLEET_EVENTS`, default `var/fleet/events-<server_id>.jsonl`); a replay merges the
-files by `ts`. Writing it never fails a call: unlike the audit log it is telemetry, not a record that gates
+each server to its own file (`GDM_FLEET_EVENTS`, default `var/fleet/events-<server_id>.jsonl`, `off` to disable;
+`GDM_SERVER_ID` and `GDM_RUN_ID` name the server and the run); a replay merges the files by `ts`, then `server_id`
+and `seq`. Raw runs to replay are in [`reports/fleet-bench/sample/`](../../reports/fleet-bench/sample/). Writing it never fails a call: unlike the audit log it is telemetry, not a record that gates
 anything.
 
 | Field | Type | Notes |
@@ -193,20 +207,22 @@ anything.
 | `reason_code` | string \| null | `FLEET_BUSY`, `TEAM_BUSY`, `LEASE_LOST`, `LEASE_EXPIRED`; on `finished`, `ok` or `error` |
 | `queue_wait_ms` | number \| null | on `admitted`, `rejected`, `timed_out` |
 | `exec_ms` | number \| null | on `finished`: database time inside the slot |
-| `in_flight`, `team_in_flight` | int | slots held after this event, as seen by the acquiring transaction (on `admitted`, `finished`) |
+| `in_flight`, `team_in_flight` | int | slots held fleet-wide and in the team after this event, as seen by the admission transaction (on `admitted`, `finished`; `in_flight` also on `slot_reclaimed`) |
 
 - `requested`: passed policy, needs a slot. `queued`: no slot at once, waiting. `admitted`: got a slot.
   `started` / `finished`: the database work inside the slot. `rejected`: refused without waiting (a cap of 0, or
   the server shutting down). `timed_out`: waited `max_wait_ms`. `slot_reclaimed`: an expired slot was removed
-  (`request_id` is the slot's call; `server_id` the server that held it).
+  (`request_id` is the slot's call; `server_id` the server that held it). `finished` is written once its slot is
+  freed (so `in_flight` counts after the release); its `ts` is when the database work ended.
 - **Never in the log**: SQL text or literals, tool arguments, result rows, the person's subject (an email),
   tokens, keys. Agent and team names are configuration, not personal data. Who did what stays in the audit log;
   the two are joined, when needed, by `request_id`.
 - All ids and fields are set by the authenticated server side; nothing in a call can set them.
 
-### Benchmark plan (stage 2)
+### Benchmark plan
 
-Acceptance criteria are fixed here, before anything is measured.
+Acceptance criteria were fixed here, before anything was measured. The harness is
+[`server/bench/fleet.ts`](../../server/bench/fleet.ts); results are under [Measured](#measured).
 
 - **Clients**: simulated, no model. Each client is a registered agent (teams 40 / 30 / 30 %, 20 % of clients
   `high` in condition C) sending a fixed list of `query` calls in a closed loop over MCP for a fixed time, and
@@ -237,13 +253,123 @@ Acceptance criteria are fixed here, before anything is measured.
 
 Results that miss a criterion are reported as such, not re-tuned until they pass.
 
+## Measured
+
+Three `gdm serve-http` processes on one laptop, sharing Postgres state; simulated clients over MCP with bearer
+tokens, closed loop for 8 s, retrying `busy` up to 3 times; 5 runs per cell (3 for the real backend), median and
+range in [`reports/fleet-bench/summary.md`](../../reports/fleet-bench/summary.md). Every database call is timed by
+the server process itself (`GDM_BENCH_TRACE`), independently of the admission code; peaks and violations come from
+those timings.
+
+**Delay backend** (every database call 200 ms longer; real DuckDB behind it):
+
+| N | | throughput q/s | peak in flight | cap violations | queue wait p95 ms | exec p95 ms | completion p95 ms |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 10 | A | 41.3 | 10 | – | 0 | 205 | 259 |
+| 10 | B | 38.8 | 10 | 0 | 21 | 206 | 276 |
+| 50 | A | 222.8 | **50** | – | 0 | 202 | 243 |
+| 50 | B | 45.0 | 10 | 0 | 896 | 204 | 1117 |
+| 100 | A | 434.4 | **100** | – | 0 | 202 | 285 |
+| 100 | B | 45.0 | 10 | 0 | 1948 | 204 | 2167 |
+| 100 | C | 45.0 | 10 | 0 | 1960 | 204 | 2181 (high: 2197) |
+
+With a fixed delay the database does not slow down under load, so A looks fast here: this table shows that the
+caps hold and what they cost in waiting, not what overload does to a database. That is the next table.
+
+**Real backend, no injected delay** (DuckDB in each server process; an analytics query of about 300 ms alone,
+support about 60 ms, finance a few ms):
+
+| N | | throughput q/s | peak in flight | exec p50 / p95 ms | completion p95 ms |
+|---:|---|---:|---:|---:|---:|
+| 10 | A | 255.5 | 8 | 1 / 61 | 81 |
+| 10 | B | 153.1 | 7 | 1 / 64 | 366 |
+| 50 | A | 55.0 | 34 | 237 / 1212 | 1588 |
+| 50 | B | 178.5 | 10 | 1 / 68 | 471 |
+| 100 | A | 35.1 | 62 | 561 / 2146 | 4105 |
+| 100 | B | 161.9 | 10 | 1 / 94 | 1246 |
+
+Without admission, the more agents, the slower every query and the fewer complete: at N = 100 the database work
+takes 2.1 s at p95 and throughput falls to 35 q/s. With the caps, execution stays under 100 ms at p95 and
+throughput stays at 150–180 q/s. The cost shows at N = 10, where nothing is overloaded: B completes 40 % fewer
+queries than A, because each query of a few milliseconds also needs an admission transaction on the shared state
+(below).
+
+**A server killed** (SIGKILL a third into a 20 s run, B, N = 50, lease 6 s, 5 runs): its slots were reclaimed
+5.9 s (5.86–6.05) after the kill, throughput was back to 90 % of before within 7 s, and no cap was exceeded.
+
+**Acceptance criteria** (as fixed above):
+
+| Criterion | Measured | Met |
+|---|---|---|
+| cap violations, B and C, every N, every run, and the kill runs | 0 | yes |
+| condition A at N ≥ 50 exceeds the global cap | peaks 50–100 | yes |
+| success rate after retries, B and C, N ≤ 50 | 100 % | yes |
+| throughput, B at N ≥ 50: ≥ 90 % of cap ÷ exec time | 90.5 % | yes, barely |
+| queue wait p95, B and C ≤ 2100 ms | max 1980 ms | yes |
+| exec p95 on the real backend, B at N = 100 vs N = 10, within 20 % | 64 → 94 ms (+47 %) | **no** |
+| high-priority completion p95, C vs B, N = 100: ≤ 50 % | 2197 vs 2170 ms (101 %) | **no** |
+| low priority in C, N = 100: admitted, no wait beyond 2100 ms | admitted; max 2012 ms | yes |
+| killed server: slots free within lease + 1 s | max 6.05 s | yes |
+| killed server: throughput back to 90 % within lease + 2 s | max 7 s | yes |
+| added latency at N = 1 (B vs A), p50, Postgres state: ≤ 15 ms | 9 ms | yes |
+
+**Why the two misses.**
+
+- *Priorities did not help.* Two causes, both in the design rather than the code. Every high-priority client was
+  in the support team (as the plan fixed), so they queued behind the support team's 3 slots, which 20 urgent
+  clients alone overfill; a priority reorders a queue, it does not add capacity. And under sustained overload every
+  wait passes the 1 s aging threshold, after which low calls rank as high by their earlier arrival: priority turns
+  into first in, first out. An exploratory run after the acceptance runs, with aging set to the full wait (2 s),
+  brought high-priority p95 to 1533 ms against 2195 ms (70 %), at the price of more `busy` answers for low ones
+  (6.7 % of attempts against 0.9 %). Priorities help when high-priority demand fits its team's cap; sizing caps
+  for it, or aging relative to the wait, is a policy choice left open.
+- *Execution time still grew 47 % with the caps.* With at most 10 queries at once the database's own work is
+  bounded, but on one laptop the three servers, Postgres and 100 clients share the CPU, and at N = 100 more
+  analytics queries are among the 10. 94 ms at p95 against 2146 ms without caps is the effect that matters; the
+  20 % bound was too tight for this setup.
+
+**The cost of admission.** Each admitted query needs about two short transactions on the shared state (taking the
+slot, freeing it), serialized fleet-wide by one lock row. On a laptop Postgres that tops out at roughly 150–180
+admissions a second for the whole fleet, which is where the real-backend throughput with caps sits. For queries of a
+few milliseconds the admission costs more than the query. If that matters: let each server lease a small block of
+slots and hand them out locally, or skip admission for queries the planner knows to be cheap. Not built.
+
+## Deviations from the proposal
+
+- **Waiting**: one admission loop per server for all its waiters, instead of only the oldest local waiter per team
+  polling; and Postgres `NOTIFY` wakes other servers when slots are freed, which the proposal called unnecessary.
+  Both were added after trial runs fell short of the throughput ceiling, together with renewing leases only when
+  due. Most of that shortfall turned out to be the finance query's second database call (below), so what `NOTIFY`
+  alone contributes was not measured.
+- **A reclaimed slot** ends the call at once but does not cancel the query (no cancel in the backend interface);
+  the lease outliving the query timeout is what holds the cap.
+- **Real backend measured on DuckDB, not on the Postgres data backend.** Adding the finance agent needs `gdm
+  pg-setup` to create its scope, which replaces the data gateway's login on the shared local database; the
+  real-backend criterion was therefore measured on DuckDB, where all servers share one machine's CPU instead of one
+  database server.
+- **Benchmark settings chosen after trial runs, before the measured runs**: the lease is 6 s in the benchmark
+  (15 s in `policy.yaml`) so a kill run fits in 20 s; the finance query of the delay runs uses no aggregate-only
+  column, because its group-size check is a second database call inside the slot and would make the throughput
+  ceiling depend on the query mix; the benchmark's policy lifts the daily quotas, which fast real-backend clients
+  otherwise reach within seconds.
+- **`finance_approver` reads through MCP now**: refund amounts as totals only (`aggregate_only`), dates and reasons;
+  no single refund, no order or customer. It needed a role grant because an agent only narrows its person's role.
+  The dev cases still deny it orders (`a106`); both regression gates pass.
+- **MCP tool descriptions are unchanged** (recorded traces of ADR 0013 depend on them); a `busy` answer explains
+  itself and carries `retryable` and `retryAfterMs`.
+
 ## Not covered
+
+- Rate limiting of calls before they reach the server: a flood of calls that end `busy` costs the server and the
+  state database work, and `busy` calls are not counted by the daily quota. Out of scope by decision.
 
 - Budgets per team (CPU, rows or cost per hour), fairness beyond aging, weights or more than two levels.
 - A persistent job queue: a call either runs within `max_wait_ms` or is told to come back.
 - Coordination by a model, or agents reporting their own load.
 - Orchestration (Kubernetes or similar) and autoscaling of servers.
-- Rate limiting of calls before they reach the server; a flood of `busy` calls still costs the server work.
 - Admission for server-authored lookups and for the payment worker; the database's own limits
   (`max_connections`) stay as they are.
-- Calls with no agent (`unregistered_clients: as_person`) count toward the global cap only, as `low`, with no team.
+- Calls with no agent (`unregistered_clients: as_person`) count toward the global cap only, as `low`, with no team
+  (decided, not a gap).
+- One machine: the benchmark runs servers, Postgres and clients on one laptop. Clock skew between machines would
+  shift lease expiry by the skew.

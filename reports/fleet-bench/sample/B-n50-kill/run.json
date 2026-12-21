@@ -1,0 +1,55 @@
+{
+  "run_id": "bench-B-n50-8f304e",
+  "c": "B",
+  "n": 50,
+  "duration": 12000,
+  "delay": 200,
+  "kill": true,
+  "t0": 1797889337096,
+  "deadline": 1797889349096,
+  "killedAt": 1797889341096,
+  "caps": {
+    "global": 10,
+    "teams": {
+      "finance": 4,
+      "analytics": 3,
+      "support": 3
+    }
+  },
+  "metrics": {
+    "condition": "B",
+    "clients": 50,
+    "delay_ms": 200,
+    "duration_ms": 12000,
+    "calls": 472,
+    "success_rate": 1,
+    "throughput_qps": 36.5,
+    "busy_attempt_rate": 0.04065040650406504,
+    "gave_up_busy": 0,
+    "errors": 0,
+    "queue_wait_p50": 617,
+    "queue_wait_p95": 939,
+    "queue_wait_max": 1434,
+    "exec_p50": 201,
+    "exec_p95": 205,
+    "completion_p50": 840,
+    "completion_p95": 1324,
+    "high_completion_p50": 1074,
+    "high_completion_p95": 6684,
+    "low_completion_p95": 1249,
+    "low_allowed": 409,
+    "aged_admissions": 19,
+    "peak_global": 10,
+    "peak_teams": {
+      "finance": 4,
+      "analytics": 3,
+      "support": 3
+    },
+    "cap_violations": 0,
+    "killed_at_ms": 4000,
+    "slots_reclaimed": 3,
+    "reclaimed_after_ms": 5995,
+    "throughput_before_kill": 44.666666666666664,
+    "recovered_after_ms": 6750
+  }
+}

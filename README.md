@@ -166,7 +166,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (372 checks, including the agent and Postgres checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (406 checks, including the agent, Postgres and fleet admission checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -370,6 +370,35 @@ with workers exiting between the provider's answer and marking it sent
 Not covered: a real provider, whose keys expire after some time. Details in
 [ADR 0012](docs/adr/0012-payment-outbox.md).
 
+### Many agents on one database
+
+Daily quotas protect the data, per person. They do not protect the database: each agent can stay inside its own
+quota while all of them together send it everything at once. Before this change, 60 agents' queries in one burst
+all ran on the database at the same moment, whatever the state store or the number of servers. So the policy now
+also caps how many queries run at once across every server sharing the state (`fleet.database` in
+[`policy.yaml`](policy/policy.yaml): 10 in all, finance 4 / analytics 3 / support 3), with two priorities. Team
+and priority come from the agent's registration, never from the call. A call that finds no slot within 2 s gets
+`busy` with a retry hint, nothing ran, and it is not charged to the daily quota; policy denials never wait. Slots
+are leased in the shared state, so a killed server's slots come back after the lease.
+
+Three server processes sharing Postgres state, simulated clients (no model), 8 s per run, 5 runs
+([`reports/fleet-bench`](reports/fleet-bench/summary.md); the database work timed by each server process itself):
+
+| Clients | Without caps: peak queries at once | With caps | Cap violations | Database time p95, real backend, without → with caps |
+|---:|---:|---:|---:|---|
+| 10 | 10 | 10 | 0 | 61 → 64 ms |
+| 50 | 50 | 10 | 0 | 1212 → 68 ms |
+| 100 | 100 | 10 | 0 | 2146 → 94 ms |
+
+The cost is waiting (queue p95 about 0.9 s at 50 clients and 1.9 s at 100, with every query 200 ms long) and an
+admission transaction per query, which limits the whole fleet to roughly 150–180 admissions a second on a laptop.
+Two of eleven criteria fixed before measuring were missed: priorities did not shorten high-priority waits (all
+high-priority clients were in one team whose cap they alone overfilled, and aging turned priority into first in,
+first out under overload), and database time with caps still grew 47 % from 10 to 100 clients. The Postgres
+data pool, which used to be the only limit (8 connections per server, waiting without end), is now sized to the
+fleet cap with a bounded wait. Each server writes an event log (JSONL) of every admission step for replay. Details
+in [ADR 0014](docs/adr/0014-fleet-admission.md).
+
 How this maps to a managed cloud (service accounts without keys, IAM database authentication, BigQuery authorized
 views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing here is deployed.
 
@@ -386,6 +415,7 @@ views and policy tags) is in [ADR 0009](docs/adr/0009-cloud-mapping.md). Nothing
 | an agent doing more than both its registration and the person allow | agents delegating to agents |
 | limits, refunds and approvals under calls sent together, from one server or several sharing Postgres ([ADR 0010](docs/adr/0010-concurrency-and-idempotency.md), [ADR 0011](docs/adr/0011-shared-state-postgres.md)) | Postgres failover |
 | each executed refund paid once, under provider failures, timeouts, duplicates and workers dying ([ADR 0012](docs/adr/0012-payment-outbox.md)) | a real provider's key expiry |
+| the database under many agents at once: fleet and team caps on concurrent queries, across servers ([ADR 0014](docs/adr/0014-fleet-admission.md)) | rate limiting of calls before they reach the server |
 
 Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md) ·
 [TypeScript server, Python data, DuckDB parser](docs/adr/0002-typescript-server-python-evals.md) ·
@@ -397,7 +427,8 @@ Design records: [two enforcement layers](docs/adr/0001-two-enforcement-layers.md
 [concurrency and idempotency](docs/adr/0010-concurrency-and-idempotency.md) ·
 [state shared by several servers](docs/adr/0011-shared-state-postgres.md) ·
 [payment outbox](docs/adr/0012-payment-outbox.md) ·
-[recorded runs to cases](docs/adr/0013-trace-to-eval.md)
+[recorded runs to cases](docs/adr/0013-trace-to-eval.md) ·
+[fleet admission](docs/adr/0014-fleet-admission.md)
 
 ## Development
 

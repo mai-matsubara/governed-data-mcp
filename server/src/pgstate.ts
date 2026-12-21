@@ -185,9 +185,15 @@ function fleetSql(s: string): string {
 
 type Db = Pick<pg.PoolClient, "query">;
 
+/** The NOTIFY channel on which servers sharing `schema` say that slots were freed. */
+const fleetChannel = (schema: string) => `gdm_fleet_${schema}`;
+
 function pgFleet(c: Db, s: string): FleetTx {
   const S = q(s);
   return {
+    async notify() {
+      await c.query("SELECT pg_notify($1, '')", [fleetChannel(s)]);
+    },
     async lock() {
       await c.query(`SELECT 1 FROM ${S}.fleet_head WHERE id = 1 FOR UPDATE`);
     },
@@ -355,7 +361,10 @@ export class PostgresStore implements Store {
   /** Resolves once the schema exists; every method awaits it. */
   readonly ready: Promise<void>;
 
-  constructor(url: string, readonly schema = "gdm_state") {
+  constructor(
+    private readonly url: string,
+    readonly schema = "gdm_state",
+  ) {
     this.pool = new pg.Pool({ connectionString: url, max: 10 });
     // Several servers may start at once: create the schema under an advisory lock.
     // DDL on a schema in use would take table locks that running transactions wait on, so it runs
@@ -499,6 +508,18 @@ export class PostgresStore implements Store {
   async payments(): Promise<Payment[]> {
     await this.ready;
     return (await this.pool.query(`SELECT * FROM ${q(this.schema)}.payment_outbox ORDER BY created_at, request_id`)).rows.map(rowToPayment);
+  }
+
+  async onFleetChange(cb: () => void): Promise<() => Promise<void>> {
+    await this.ready;
+    const c = new pg.Client({ connectionString: this.url });
+    c.on("error", () => {}); // a lost listener only means waiters fall back to polling
+    await c.connect();
+    c.on("notification", () => cb());
+    await c.query(`LISTEN ${q(fleetChannel(this.schema))}`);
+    return async () => {
+      await c.end().catch(() => {});
+    };
   }
 
   async close() {

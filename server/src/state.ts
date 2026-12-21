@@ -419,6 +419,7 @@ function sqliteFleet(db: DatabaseSync): FleetTx {
   return {
     // The IMMEDIATE transaction already holds the file's only write lock.
     async lock() {},
+    async notify() {},
     async expireSlots(now) {
       const gone = (db.prepare("SELECT * FROM fleet_slots WHERE lease_until <= ?").all(now) as Record<string, unknown>[]).map(rowToSlot);
       db.prepare("DELETE FROM fleet_slots WHERE lease_until <= ?").run(now);

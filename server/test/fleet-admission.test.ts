@@ -141,10 +141,12 @@ describe.each(setups)("fleet admission: $name", (setup) => {
     await closeStores(stores);
   });
 
-  it("without admission (as before ADR 0014) every query of the burst runs at once", async () => {
+  it("without admission (as before ADR 0014) the burst runs far past every cap", async () => {
     const b = await burst(without, db);
     report(`${setup.name}, no admission`, b);
-    expect(b.peak).toBe(callers.length);
+    // Usually all 60 at once; the quota transactions before the queries can spread the starts a bit.
+    expect(b.peak).toBeGreaterThan(2 * GLOBAL_CAP);
+    for (const team of TEAMS) expect(b.teamPeak[team]).toBeGreaterThan(TEAM_CAPS[team]!);
   });
 
   it(`with admission at most ${GLOBAL_CAP} queries run on the database at once`, () => {
@@ -189,14 +191,18 @@ describe.each(storeKinds)("admission details (%s)", (kind) => {
 
   it("a call that finds no slot in time is busy, retryable, and not charged to the daily quota", async () => {
     const svc = new Service(engine, store);
-    const [a, b] = await Promise.all([svc.query(ana(1), "SELECT 1 AS x"), svc.query(ana(2), "SELECT 1 AS x")]);
-    expect(a.decision).toBe("allow");
+    const rs = await Promise.all([svc.query(ana(1), "SELECT 1 AS x"), svc.query(ana(2), "SELECT 1 AS x")]);
+    // Which of the two gets the one slot is not fixed; one does, the other waits 300 ms and gives up.
+    expect(rs.map((r) => r.decision).sort()).toEqual(["allow", "busy"]);
+    const i = rs.findIndex((r) => r.decision === "busy");
+    const b = rs[i]!;
+    const who = `u${i + 1}@corp.example`;
     expect(b).toMatchObject({ decision: "busy", retryable: true, reasons: [{ code: "FLEET_BUSY" }] });
     expect(b.retryAfterMs).toBeGreaterThanOrEqual(500);
     expect(b.retryAfterMs).toBeLessThanOrEqual(1500);
     const day = new Date().toISOString().slice(0, 10);
-    expect((await store.usageToday("u2@corp.example", "query", day)).calls).toBe(0);
-    const audit = (await store.entries()).filter((e) => e.subject === "u2@corp.example");
+    expect((await store.usageToday(who, "query", day)).calls).toBe(0);
+    const audit = (await store.entries()).filter((e) => e.subject === who);
     expect(audit.map((e) => [e.decision, e.reasons])).toEqual([["busy", ["FLEET_BUSY"]]]);
     // A policy denial never waits and still counts.
     const denied = await svc.query(ana(3), "SELECT email FROM customers");

@@ -170,6 +170,8 @@ export class Admission {
   private readonly toRemove = new Set<string>();
   private readonly toRelease = new Map<string, (c: { inFlight: number; teamInFlight: Map<string, number> }) => void>();
   private running: Promise<void> | null = null;
+  private lastRefresh = 0;
+  private lastRenew = 0;
   private again = false;
   private poll: NodeJS.Timeout | null = null;
   private readonly heartbeat: NodeJS.Timeout;
@@ -196,7 +198,17 @@ export class Admission {
       if (this.held.size) this.kick();
     }, Math.max(50, Math.floor(fleet.lease_ms / 3)));
     this.heartbeat.unref();
+    // Where the store can tell us, a slot freed on another server wakes our waiters at once.
+    this.unsubscribe = store.onFleetChange
+      ? store
+          .onFleetChange(() => {
+            if (this.waiting.size) this.kick();
+          })
+          .catch(() => async () => {})
+      : Promise.resolve(async () => {});
   }
+
+  private readonly unsubscribe: Promise<() => Promise<void>>;
 
   /** Runs `work` while holding a slot; throws BusyError if no slot came within max_wait_ms. */
   async run<T>(t: Ticket, work: () => Promise<T>, outcome: (r: T) => "ok" | "error" = () => "ok"): Promise<T> {
@@ -290,12 +302,17 @@ export class Admission {
       });
   }
 
+  /** With a change channel (Postgres) polling is only the fallback; without one it is how waiters learn. */
+  private pollMs(): number {
+    return this.store.onFleetChange ? 100 + Math.random() * 50 : 25 + Math.random() * 25;
+  }
+
   private schedule() {
     if (this.poll || (!this.waiting.size && !this.toRelease.size && !this.toRemove.size)) return;
     this.poll = setTimeout(() => {
       this.poll = null;
       this.kick();
-    }, 25 + Math.random() * 25);
+    }, this.pollMs());
   }
 
   private async tick() {
@@ -311,7 +328,11 @@ export class Admission {
     const add = [...this.waiting.values()].filter((x) => !x.registered);
     const remove = [...this.toRemove];
     const release = [...this.toRelease];
-    const renew = [...this.held.keys()];
+    // Leases are refreshed when due, not on every tick: each statement here is a round trip
+    // while the fleet's admission lock is held.
+    const refresh = now - this.lastRefresh >= WAITER_LEASE_MS / 3;
+    const renewDue = now - this.lastRenew >= this.fleet.lease_ms / 3;
+    const renew = renewDue ? [...this.held.keys()] : [];
     const mine = new Set(this.waiting.keys());
     const lease = this.fleet.lease_ms;
     const agingMs = this.fleet.low_priority_aging_ms;
@@ -324,7 +345,7 @@ export class Admission {
       await f.removeWaiters(remove);
       await f.removeSlots(release.map(([id]) => id));
       await f.addWaiters(add.map((x) => ({ ...x.w, leaseUntil: now + WAITER_LEASE_MS })));
-      await f.refreshWaiters(this.serverId, now + WAITER_LEASE_MS);
+      if (refresh) await f.refreshWaiters(this.serverId, now + WAITER_LEASE_MS);
       const kept = new Set(await f.renewSlots(renew, now + lease));
       const waiters = await f.waiters();
       const live = await f.slots();
@@ -333,8 +354,10 @@ export class Admission {
       const slots: Slot[] = won.map((w) => ({ id: w.id, team: w.team, priority: w.priority, serverId: this.serverId, agent: w.agent, acquiredAt: now, leaseUntil: now + lease }));
       await f.addSlots(slots);
       await f.removeWaiters(won.map((w) => w.id));
-      const after = await f.slots();
-      // The backstop: whatever the ranking did, no grant may leave a cap exceeded.
+      if (release.length || reclaimed.length || remove.length) await f.notify();
+      // The backstop: whatever the ranking did, no grant may leave a cap exceeded. Counted again
+      // from the table, not from the ranking.
+      const after = slots.length ? await f.slots() : live;
       if (slots.length) {
         const byTeam = (t: string) => after.filter((s) => s.team === t).length;
         if (after.length > this.caps.global || slots.some((s) => s.team !== null && this.caps.teams[s.team] !== undefined && byTeam(s.team) > this.caps.teams[s.team]!)) {
@@ -346,6 +369,8 @@ export class Admission {
       return { reclaimed, kept, won, blocked: r.blocked, inFlight: after.length, teamCounts };
     });
 
+    if (refresh) this.lastRefresh = now;
+    if (renewDue) this.lastRenew = now;
     for (const x of add) x.registered = true;
     for (const id of remove) this.toRemove.delete(id);
     for (const [id, done] of release) {
@@ -420,6 +445,7 @@ export class Admission {
       this.kick();
       await this.running;
     }
+    await (await this.unsubscribe)();
     await this.events?.close();
   }
 }
