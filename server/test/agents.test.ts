@@ -191,3 +191,29 @@ describe("audit and redaction", () => {
 });
 
 const LEGACY_HASH = "58a806fac12e57b80e3d3a1c16246addc160c0acd41c30067a71cb3d8d99e438";
+
+describe("separation of duties in finance", () => {
+  const fran = who("fran@corp.example"); // finance analyst
+  const franBot = via("fran@corp.example", "finance-reporting");
+
+  it("the approver reads nothing through MCP, directly or through the finance agent", async () => {
+    expect(codes(await svc.query(fin, "SELECT reason, sum(amount) AS total FROM refunds GROUP BY reason"))).toEqual(["TABLE_NOT_ALLOWED"]);
+    expect(() => withAgent(policy, fin, "finance-reporting")).toThrow(/may not act for role finance_approver/);
+  });
+
+  it("the analyst cannot request refunds or approve them", async () => {
+    expect(codes(await svc.requestAction(fran, "issue_refund", { order_id: 2, amount: 30, reason: "damaged" }))).toEqual(["ACTION_NOT_ALLOWED"]);
+    const rows = await svc.engine.lookup(sam, "SELECT order_id FROM orders WHERE status = 'completed' AND amount >= 500 ORDER BY order_id LIMIT 1", []);
+    const req = await svc.requestAction(sam, "issue_refund", { order_id: Number(rows[0]!.order_id), amount: 300, reason: "damaged" });
+    expect(req.decision).toBe("pending");
+    expect(codes(await svc.decide(fran, String(req.requestId), "approve"))).toEqual(["NOT_AN_APPROVER"]);
+    expect((await state.getRequest(String(req.requestId)))!.status).toBe("pending");
+  });
+
+  it("through the agent the analyst gets refund totals only, and no action tools", async () => {
+    expect((await svc.query(franBot, "SELECT reason, sum(amount) AS total, count(*) AS n FROM refunds GROUP BY reason")).decision).toBe("allow");
+    expect(codes(await svc.query(franBot, "SELECT amount FROM refunds LIMIT 5"))).toContain("AGGREGATE_ONLY_NOT_AGGREGATED");
+    expect(codes(await svc.query(franBot, "SELECT count(*) FROM orders"))).toEqual(["TABLE_NOT_ALLOWED"]);
+    expect(codes(await svc.requestAction(franBot, "issue_refund", { order_id: 2, amount: 30, reason: "damaged" }))).toEqual(["AGENT_TOOL_NOT_ALLOWED"]);
+  });
+});

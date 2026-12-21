@@ -17,7 +17,7 @@ import { pgStateAvailable, STATE_FILE } from "./stores.js";
 
 const CAPS: Record<string, number> = { finance: 4, analytics: 3, support: 3 };
 const TEAMS = [
-  { team: "finance", subject: "fin@corp.example", agent: "finance-reporting", sql: "SELECT reason, sum(amount) AS total FROM refunds GROUP BY reason" },
+  { team: "finance", subject: "fran@corp.example", agent: "finance-reporting", sql: "SELECT reason, sum(amount) AS total FROM refunds GROUP BY reason" },
   { team: "analytics", subject: "ana@corp.example", agent: "analytics-agent", sql: "SELECT region, count(*) AS n FROM orders GROUP BY region" },
   { team: "support", subject: "sam@corp.example", agent: "support-bot", sql: "SELECT count(*) AS n FROM orders" },
 ];

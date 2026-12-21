@@ -10,3 +10,4 @@ principals:
   cory@vendor.example:  { role: contractor }
   fin@corp.example:     { role: finance_approver }
   fiona@corp.example:   { role: finance_approver }
+  fran@corp.example:    { role: finance_analyst }

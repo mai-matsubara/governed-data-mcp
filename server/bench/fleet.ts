@@ -42,7 +42,7 @@ type Condition = "A" | "B" | "C";
 
 /** What each kind of client sends. `real` is used when there is no injected delay. */
 const KINDS = [
-  { kind: "finance", team: "finance", agent: "finance-reporting", role: "finance_approver", attrs: {}, share: 0.4, high: false,
+  { kind: "finance", team: "finance", agent: "finance-reporting", role: "finance_analyst", attrs: {}, share: 0.4, high: false,
     sql: "SELECT reason, count(*) AS n FROM refunds GROUP BY reason",
     real: "SELECT reason, date_trunc('month', requested_at) AS m, sum(amount) AS total, count(*) AS n FROM refunds GROUP BY ALL" },
   { kind: "analytics", team: "analytics", agent: "analytics-agent", role: "analyst", attrs: {}, share: 0.3, high: false,

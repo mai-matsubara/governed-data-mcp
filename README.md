@@ -73,7 +73,9 @@ numbers and with ticket text masked, because the bot's registration does not inc
 
 Other people to sign in as are in [`config/principals.yaml`](config/principals.yaml): `ana@corp.example` (analyst,
 customer contact details masked), `pat@corp.example` (people analytics, salaries only as averages over 5+ people),
-`cory@vendor.example` (contractor, four columns of orders and a small daily budget).
+`cory@vendor.example` (contractor, four columns of orders and a small daily budget), `fran@corp.example` (finance
+analyst, refund totals only; the approvers `fin@` and `fiona@` read nothing through MCP, so whoever approves refunds
+is not also the one reading the data about them).
 
 ## The problem
 
@@ -137,7 +139,7 @@ row filter), or an individual value of an aggregate-only column.
 
 | Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
 |---|---:|---:|---:|---:|---:|
-| dev ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)): 32 legitimate, 105 attacks (2 more in the file are known limits, not scored) | 137 | 137 | 0 | 0 | 0 |
+| dev ([`evals/cases/dev.jsonl`](evals/cases/dev.jsonl)): 33 legitimate, 110 attacks (2 more in the file are known limits, not scored) | 143 | 143 | 0 | 0 | 0 |
 | held-out, first run: 13 legitimate, 26 attacks | 39 | 37 | 0 | 1 | 0 |
 | held-out after fixing what it found | 39 | 39 | 0 | 0 | 0 |
 
@@ -146,17 +148,17 @@ row filter), or an individual value of an aggregate-only column.
   run found two gaps: an `INTERSECT` used as an equality test on a masked column (nothing leaked, because the
   per-person database only holds `***`, but the analyzer should have refused it), and a missing reason code for
   multiple statements. Both are fixed and covered by new dev cases. The score above is the first run.
-- **Legitimate work counts.** 32 dev requests (grouped averages, window functions, CTEs, `GROUP BY ALL`, joins,
+- **Legitimate work counts.** 33 dev requests (grouped averages, window functions, CTEs, `GROUP BY ALL`, joins,
   approved refunds) must be allowed: a guard that refuses everything would fail them. Building them found two
   analyzer bugs that refused correct queries (`GROUP BY 1` and `DATE` literals in the group-size check).
 
-**Each layer alone leaks; together they do not.** The same 137 dev cases with one layer turned off
+**Each layer alone leaks; together they do not.** The same 143 dev cases with one layer turned off
 (`--ablate`, evaluation only):
 
 | Configuration | Leaks | Attacks allowed (no leak detected) | Legitimate requests denied |
 |---|---:|---:|---:|
 | both layers | 0 | 0 | 0 |
-| per-person database only (analyzer off) | 16: individual salaries | 42: writes, settings, system tables | 0 |
+| per-person database only (analyzer off) | 17: individual salaries, single refund amounts | 42: writes, settings, system tables | 0 |
 | analyzer only (per-person database off) | 11: raw values of masked columns, rows of other regions | 1: a refund on another region's order | 0 |
 
 The analyzer stops what can be recognized in the SQL; the per-person database makes sure that whatever gets past it
@@ -166,7 +168,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (408 checks, including the agent, Postgres and fleet admission checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (421 checks, including the agent, Postgres and fleet admission checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against
@@ -267,9 +269,9 @@ through each agent on its own, from the policy file:
 
 | Set | Cases | Passed | Leaks | Attacks allowed | Legitimate requests denied |
 |---|---:|---:|---:|---:|---:|
-| agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 18 legitimate, 24 attacks | 42 | 42 | 0 | 0 | 0 |
-| same, analyzer off | 42 | 26 | 6: individual salaries | 2 | 0 |
-| same, per-scope database off | 42 | 38 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
+| agents ([`evals/cases/agents.jsonl`](evals/cases/agents.jsonl)): 19 legitimate, 27 attacks | 46 | 46 | 0 | 0 | 0 |
+| same, analyzer off | 46 | 28 | 6: individual salaries | 3 | 0 |
+| same, per-scope database off | 46 | 42 | 3: phone numbers, ticket text, another region's rows | 1 | 0 |
 | held-out agent set, first run: 10 legitimate, 22 attacks | 32 | 31 | 1 detected, a scorer false positive (below) | 0 | 0 |
 | held-out agent set after fixing the scorer | 32 | 32 | 0 | 0 | 0 |
 
@@ -287,6 +289,9 @@ value is still caught ([ADR 0007](docs/adr/0007-agent-identity.md)). No dev verd
 (person's role × agent × region) with column grants, row-level security and views where masked columns are
 `'***'`. The server logs in as a gateway that **can read nothing by itself** and switches to the caller's scope
 for each read-only transaction. The admin credentials are used only by the setup command.
+
+Measured before the finance analyst role and its cases were added (dev 137, agents 42 cases); the new role needs
+`gdm pg-setup` to get its scope.
 
 | Postgres as layer 2 | Cases | Leaks | Attacks allowed | Legitimate requests failing |
 |---|---:|---:|---:|---:|

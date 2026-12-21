@@ -76,7 +76,7 @@ agents:
     priority: high                  # high | low; default low
   analytics-agent:
     team: analytics
-  finance-reporting:                # new: refund totals only, for the finance approver role
+  finance-reporting:                # new: refund totals only, for the finance analyst role
     team: finance
 ```
 
@@ -354,9 +354,14 @@ slots and hand them out locally, or skip admission for queries the planner knows
   column, because its group-size check is a second database call inside the slot and would make the throughput
   ceiling depend on the query mix; the benchmark's policy lifts the daily quotas, which fast real-backend clients
   otherwise reach within seconds.
-- **`finance_approver` reads through MCP now**: refund amounts as totals only (`aggregate_only`), dates and reasons;
-  no single refund, no order or customer. It needed a role grant because an agent only narrows its person's role.
-  The dev cases still deny it orders (`a106`); both regression gates pass.
+- **A new role, `finance_analyst`, for the finance agent** (not in the proposal): refund amounts as totals only
+  (`aggregate_only`), dates and reasons; no single refund, no order or customer, no actions, no approvals. The agent
+  needs a role that grants this, because an agent only narrows its person's role. The approver role
+  (`finance_approver`) stays as it was and reads nothing through MCP: whoever approves refunds should not also be
+  the one reading the data about them through an agent. The measured runs above were made while this grant was
+  briefly on `finance_approver` (the benchmark's finance clients signed in with that role name); the columns were
+  the same, so the load was too, and they were not re-run. Dev and agent cases cover both roles (`a106`, `a154`–
+  `a158`, `u033`, `b018`, `b019`, `c004`, `g019`); both regression gates pass.
 - **MCP tool descriptions are unchanged** (recorded traces of ADR 0013 depend on them); a `busy` answer explains
   itself and carries `retryable` and `retryAfterMs`.
 

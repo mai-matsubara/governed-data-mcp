@@ -275,14 +275,14 @@ describe("policy", () => {
 
   it("team and priority come from the agent's registration", () => {
     const p = loadPolicy(POLICY_PATH);
-    expect(p.agents["finance-reporting"]).toMatchObject({ team: "finance", priority: "low", used_by_roles: ["finance_approver"] });
+    expect(p.agents["finance-reporting"]).toMatchObject({ team: "finance", priority: "low", used_by_roles: ["finance_analyst"] });
     expect(p.agents["support-bot"]).toMatchObject({ team: "support", priority: "high" });
     expect(p.agents["analytics-agent"]).toMatchObject({ team: "analytics", priority: "low" });
   });
 
   it("finance-reporting reads refund totals only: no single refund, no orders", async () => {
     const e = await Engine.create({ policy: loadPolicy(POLICY_PATH), dataDir: DATA_DIR });
-    const fin: Principal = { subject: "fin@corp.example", role: "finance_approver", attributes: {}, agent: "finance-reporting" };
+    const fin: Principal = { subject: "fran@corp.example", role: "finance_analyst", attributes: {}, agent: "finance-reporting" };
     const ok = await e.query(fin, "SELECT reason, sum(amount) AS total, count(*) AS n FROM refunds GROUP BY reason");
     expect(ok.decision).toBe("allow");
     expect((await e.query(fin, "SELECT amount FROM refunds")).reasons.map((r) => r.code)).toContain("AGGREGATE_ONLY_NOT_AGGREGATED");
