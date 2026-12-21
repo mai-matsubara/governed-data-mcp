@@ -259,7 +259,9 @@ Three `gdm serve-http` processes on one laptop, sharing Postgres state; simulate
 tokens, closed loop for 8 s, retrying `busy` up to 3 times; 5 runs per cell (3 for the real backend), median and
 range in [`reports/fleet-bench/summary.md`](../../reports/fleet-bench/summary.md). Every database call is timed by
 the server process itself (`GDM_BENCH_TRACE`), independently of the admission code; peaks and violations come from
-those timings.
+those timings. In this benchmark mode (and only there) a query result also carries its `request_id`, the id in the
+event log and the timings, so each client call can be matched to its admission events and database calls; normal
+results, and so what agents see, are unchanged.
 
 **Delay backend** (every database call 200 ms longer; real DuckDB behind it):
 

@@ -161,8 +161,11 @@ interface CallRec {
   s: number;
   e: number;
   d: string;
+  reason: string | null;
   attempts: number;
   busy: number;
+  request_id: string | null;
+  request_ids: string[];
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -226,13 +229,17 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
       while (Date.now() < deadline && !dead.has(cl.srv.i)) {
         const s = Date.now();
         let d = "error";
+        let reason: string | null = null;
         let attempts = 0;
         let busy = 0;
+        const ids: string[] = [];
         try {
           for (;;) {
             attempts++;
             const r = await call(cl);
             d = r.decision;
+            reason = (r.reasons as { code: string }[] | undefined)?.[0]?.code ?? null;
+            if (typeof r.request_id === "string") ids.push(r.request_id);
             if (d !== "busy" || attempts > MAX_RETRIES) break;
             busy++;
             await sleep(r.retryAfterMs ?? 1000);
@@ -241,8 +248,10 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
         } catch {
           if (dead.has(cl.srv.i)) return; // its server was killed
           d = "error";
+          reason = "CLIENT_ERROR";
         }
-        recs.push({ c: cl.i, kind: cl.k.kind, team: cl.k.team, high: cl.k.high, s, e: Date.now(), d, attempts, busy });
+        // request_id: the last attempt's (the one `d` is from); request_ids: every attempt, busy ones included.
+        recs.push({ c: cl.i, kind: cl.k.kind, team: cl.k.team, high: cl.k.high, s, e: Date.now(), d, reason, attempts, busy, request_id: ids.at(-1) ?? null, request_ids: ids });
       }
     }),
   );

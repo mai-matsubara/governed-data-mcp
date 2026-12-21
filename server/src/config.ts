@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Engine } from "./engine.js";
 import { loadDirectory, type Directory } from "./identity.js";
 import { loadPolicy, type Policy, type Principal } from "./policy.js";
-import { Service } from "./service.js";
+import { currentQuery, Service } from "./service.js";
 import { State } from "./state.js";
 import type { Store } from "./store.js";
 import { PostgresStore, readStateUrl } from "./pgstate.js";
@@ -68,7 +68,8 @@ export async function openRuntime(): Promise<Runtime> {
       queryTimeoutMs: engine.queryTimeoutMs,
     });
   }
-  return { service: new Service(engine, state, { admission }), directory: loadDirectory(paths.principals, policy) };
+  const bench = Boolean(Number(process.env.GDM_BENCH_DELAY_MS ?? 0) || process.env.GDM_BENCH_TRACE);
+  return { service: new Service(engine, state, { admission, revealQueryId: bench }), directory: loadDirectory(paths.principals, policy) };
 }
 
 /**
@@ -76,6 +77,8 @@ export async function openRuntime(): Promise<Runtime> {
  *   GDM_BENCH_DELAY_MS  adds a fixed wait before every database call (the real backend still runs);
  *   GDM_BENCH_TRACE     appends the start and end of every database call to a JSONL file, to count
  *                       how many ran at once independently of the admission events.
+ * Either one also adds the call's `request_id` to query results and trace lines, so a client's
+ * calls can be matched to their database calls and admission events.
  */
 function benchWrapper(policy: Policy): ((r: Runner, p: Principal) => Runner) | undefined {
   const delay = Number(process.env.GDM_BENCH_DELAY_MS ?? 0);
@@ -85,7 +88,7 @@ function benchWrapper(policy: Policy): ((r: Runner, p: Principal) => Runner) | u
   process.stderr.write(
     `governed-data-mcp: WARNING benchmark mode: ${delay ? `every database call waits ${delay} ms more` : ""}${delay && traceFile ? "; " : ""}${
       traceFile ? `database call timings go to ${traceFile}` : ""
-    }. Not for normal use.\n`,
+    }; query results carry their request_id. Not for normal use.\n`,
   );
   const sink = traceFile ? openTrace(traceFile) : undefined;
   const timed = async <T>(p: Principal, fn: () => Promise<T>): Promise<T> => {
@@ -95,7 +98,7 @@ function benchWrapper(policy: Policy): ((r: Runner, p: Principal) => Runner) | u
       return await fn();
     } finally {
       const team = p.agent !== undefined ? (policy.agents[p.agent]?.team ?? null) : null;
-      sink?.(`${JSON.stringify({ s, e: Date.now(), team })}\n`);
+      sink?.(`${JSON.stringify({ s, e: Date.now(), team, request_id: currentQuery.getStore()?.id ?? null })}\n`);
     }
   };
   return (r, p) => ({

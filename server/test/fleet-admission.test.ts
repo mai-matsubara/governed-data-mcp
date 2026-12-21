@@ -194,6 +194,7 @@ describe.each(storeKinds)("admission details (%s)", (kind) => {
     const rs = await Promise.all([svc.query(ana(1), "SELECT 1 AS x"), svc.query(ana(2), "SELECT 1 AS x")]);
     // Which of the two gets the one slot is not fixed; one does, the other waits 300 ms and gives up.
     expect(rs.map((r) => r.decision).sort()).toEqual(["allow", "busy"]);
+    expect(rs.some((r) => "request_id" in r)).toBe(false); // only in benchmark mode
     const i = rs.findIndex((r) => r.decision === "busy");
     const b = rs[i]!;
     const who = `u${i + 1}@corp.example`;
@@ -219,6 +220,20 @@ describe.each(storeKinds)("admission details (%s)", (kind) => {
     const svc = new Service(engine, store, { admission: adm });
     expect((await svc.query(ana(4), "SELECT 1 AS x")).decision).toBe("allow");
     expect(events.find((e) => e.event === "slot_reclaimed")).toMatchObject({ request_id: "Q-dead", server_id: "gone", reason_code: "LEASE_EXPIRED" });
+    await adm.close();
+  });
+
+  it("in benchmark mode every query result, busy ones too, carries the request_id of its events", async () => {
+    const events: FleetEvent[] = [];
+    const adm = new Admission(store, policy().fleet!.database, { serverId: "s1", queryTimeoutMs: 5000, events: { write: (e) => void events.push(e), close: async () => {} } });
+    const svc = new Service(engine, store, { admission: adm, revealQueryId: true });
+    const rs = await Promise.all([svc.query(ana(5), "SELECT 1 AS x"), svc.query(ana(6), "SELECT 1 AS x")]);
+    expect(rs.map((r) => r.decision).sort()).toEqual(["allow", "busy"]);
+    for (const r of rs) {
+      expect(r.request_id).toMatch(/^Q-[0-9a-f]{12}$/);
+      const own = events.filter((e) => e.request_id === r.request_id).map((e) => e.event);
+      expect(own).toContain(r.decision === "allow" ? "finished" : "timed_out");
+    }
     await adm.close();
   });
 
