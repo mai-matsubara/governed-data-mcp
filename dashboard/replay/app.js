@@ -1,0 +1,692 @@
+// Replay (and live view) of the fleet event log: two runs side by side on one clock.
+// Replay: loads a manifest and its JSONL files. Live (?live=1, served by live/server.mjs): the same
+// UI fed over server-sent events as the servers write their files.
+
+import { parseJsonl } from "../lib/schema.js";
+import { buildRun, capsFor, clientState, peakUntil, summarize, valueAt } from "../lib/model.js";
+
+const params = new URLSearchParams(location.search);
+const LIVE = params.has("live");
+const MAX_DOTS = 100;
+const $ = (sel, root = document) => root.querySelector(sel);
+const SVGNS = "http://www.w3.org/2000/svg";
+
+const state = {
+  manifest: null,
+  manifestUrl: null,
+  runs: new Map(), // id -> {entry, events, clientMap, invalid, model, dirty}
+  sides: { left: null, right: null },
+  t: 0,
+  T: 1000,
+  playing: false,
+  speed: Number(params.get("speed")) === 4 ? 4 : 1,
+  following: LIVE, // live: the clock follows wall time
+  live: null,
+  lastFrame: 0,
+  lastTiles: 0,
+};
+
+// ---------- formatting ----------
+const fmtS = (ms) => (ms === null || ms === undefined ? "–" : ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`);
+const pct = (x) => (x === null ? "–" : `${Math.round(x * 100)}%`);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+// ---------- theme ----------
+const theme = params.get("theme");
+if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
+$("#theme").addEventListener("click", () => {
+  const dark =
+    document.documentElement.dataset.theme === "dark" ||
+    (!document.documentElement.dataset.theme && matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "light" : "dark";
+});
+
+// ---------- loading (replay) ----------
+async function fetchText(url) {
+  const res = await fetch(url, { cache: "no-cache" });
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  return res.text();
+}
+
+async function loadManifest() {
+  const candidates = params.get("manifest")
+    ? [params.get("manifest")]
+    : [document.querySelector('meta[name="manifest"]')?.content ?? "../fixtures/synthetic/manifest.json"];
+  let lastErr;
+  for (const c of candidates) {
+    try {
+      const url = new URL(c, location.href);
+      const m = JSON.parse(await fetchText(url));
+      state.manifestUrl = url;
+      return m;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
+}
+
+async function loadRun(id) {
+  if (state.runs.has(id)) return state.runs.get(id);
+  const entry = state.manifest.runs.find((r) => r.id === id);
+  if (!entry) throw new Error(`run ${id} is not in the manifest`);
+  const texts = await Promise.all(entry.events.map((p) => fetchText(new URL(p, state.manifestUrl))));
+  const events = [];
+  let invalid = 0;
+  for (const t of texts) {
+    const r = parseJsonl(t);
+    events.push(...r.events);
+    invalid += r.errors.length;
+    for (const e of r.errors.slice(0, 3)) console.warn(`invalid line ${e.line} in run ${id}: ${e.errors.join("; ")}`);
+  }
+  let clientMap = [];
+  if (entry.client_map) {
+    const t = await fetchText(new URL(entry.client_map, state.manifestUrl));
+    clientMap = t.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+  }
+  const run = { entry, events, clientMap, invalid, model: null, dirty: true };
+  state.runs.set(id, run);
+  return run;
+}
+
+function modelOf(run) {
+  if (run.dirty || !run.model) {
+    run.model = buildRun({
+      events: run.events,
+      clientMap: run.clientMap,
+      fleet: run.entry.fleet,
+      marks: run.entry.marks ?? [],
+      startedAt: run.entry.started_at,
+    });
+    run.dirty = false;
+  }
+  return run.model;
+}
+
+// ---------- side panels ----------
+function makeSide(key) {
+  const root = $(`#${key}`);
+  root.replaceChildren($("#side-tpl").content.cloneNode(true));
+  const side = {
+    key,
+    root,
+    run: null,
+    dots: [],
+    title: $(".run-title", root),
+    sub: $(".run-sub", root),
+    select: $(".run-select", root),
+    grid: $(".grid", root),
+    chart: $(".chart", root),
+    chartKey: $(".chart-key", root),
+    tip: $(".tip", root),
+    teams: $(".teams", root),
+    details: $(".details", root),
+    tiles: {
+      ok: $(".v-ok", root), okSub: $(".s-ok", root),
+      fail: $(".v-fail", root), failSub: $(".s-fail", root),
+      peak: $(".v-peak", root), peakSub: $(".s-peak", root),
+      lat: $(".v-lat", root), latSub: $(".s-lat", root),
+    },
+    chartParts: null,
+  };
+  side.select.hidden = LIVE;
+  side.select.addEventListener("change", async () => {
+    await setSideRun(side, side.select.value);
+    const u = new URL(location.href);
+    u.searchParams.set(key, side.select.value);
+    history.replaceState(null, "", u);
+  });
+  side.chart.addEventListener("mousemove", (ev) => hoverChart(side, ev));
+  side.chart.addEventListener("mouseleave", () => {
+    side.tip.hidden = true;
+    side.chartParts?.hover.setAttribute("visibility", "hidden");
+  });
+  return side;
+}
+
+function fillSelect(side) {
+  side.select.replaceChildren(
+    ...state.manifest.runs.map((r) => {
+      const o = document.createElement("option");
+      o.value = r.id;
+      o.textContent = r.id;
+      o.title = r.label;
+      return o;
+    }),
+  );
+  side.select.hidden = LIVE || state.manifest.runs.length < 2;
+}
+
+async function setSideRun(side, id) {
+  side.run = id ? await loadRun(id) : null;
+  if (side.run) side.select.value = id;
+  layout();
+}
+
+function sideCaps(side) {
+  if (!side.run) return capsFor({ fleet: null }, state.manifest ?? {});
+  return capsFor(side.run.entry, state.manifest);
+}
+
+function teamCapText(teamCaps) {
+  return Object.entries(teamCaps)
+    .map(([t, c]) => `${t} ${c}`)
+    .join(", ");
+}
+
+function describeSide(side) {
+  if (!side.run) {
+    side.title.textContent = LIVE ? "Waiting for a burst" : "No run";
+    side.sub.textContent = LIVE ? "Press Start burst." : "";
+    return;
+  }
+  const e = side.run.entry;
+  const caps = sideCaps(side);
+  side.title.textContent = e.label;
+  const who = `${e.clients} clients · ${e.servers.length} servers`;
+  side.sub.textContent = caps.enforced
+    ? `${who} · database cap ${caps.cap}; teams ${teamCapText(caps.teamCaps)}`
+    : `${who} · no cap enforced; dashed lines show the proposed caps`;
+  side.grid.setAttribute("aria-label", `${e.clients} simulated clients, ${e.label}`);
+}
+
+function buildDots(side) {
+  const m = side.run ? modelOf(side.run) : null;
+  const ids = m ? [...m.clients.keys()].sort() : [];
+  const shown = ids.slice(0, MAX_DOTS);
+  side.grid.replaceChildren();
+  side.dots = shown.map((id, i) => {
+    const col = i % 10;
+    const row = Math.floor(i / 10);
+    const cx = 10 + col * 20;
+    const cy = 10 + row * 20;
+    const g = document.createElementNS(SVGNS, "g");
+    const shape = document.createElementNS(SVGNS, "rect");
+    shape.classList.add("dot");
+    g.append(shape);
+    const client = m.clients.get(id);
+    if (client.priority === "high") {
+      const ring = document.createElementNS(SVGNS, "circle");
+      ring.setAttribute("cx", cx);
+      ring.setAttribute("cy", cy);
+      ring.setAttribute("r", 9.2);
+      ring.classList.add("hi-ring");
+      g.append(ring);
+    }
+    const title = document.createElementNS(SVGNS, "title");
+    g.append(title);
+    side.grid.append(g);
+    return { id, cx, cy, shape, title, state: null };
+  });
+  if (m && ids.length > MAX_DOTS) {
+    const t = document.createElementNS(SVGNS, "text");
+    t.textContent = `first ${MAX_DOTS} of ${ids.length}`;
+    side.grid.append(t);
+  }
+}
+
+function setDot(d, s, client) {
+  if (d.state === s) return;
+  d.state = s;
+  const r = s === "failed" ? 6 : s === "waiting" ? 5.4 : 7;
+  d.shape.setAttribute("x", d.cx - r);
+  d.shape.setAttribute("y", d.cy - r);
+  d.shape.setAttribute("width", 2 * r);
+  d.shape.setAttribute("height", 2 * r);
+  d.shape.setAttribute("rx", s === "failed" ? 1.5 : r);
+  d.shape.setAttribute("class", `dot s-${s}`);
+  d.title.textContent = `${d.id} · ${client.team ?? "no team"} · ${client.priority} priority · ${s}`;
+}
+
+// ---------- chart ----------
+function scales() {
+  let yMax = 1;
+  for (const side of Object.values(state.sides)) {
+    if (!side?.run) continue;
+    const m = modelOf(side.run);
+    yMax = Math.max(yMax, peakUntil(m.db), peakUntil(m.slots));
+    const c = sideCaps(side).cap;
+    if (c !== null) yMax = Math.max(yMax, c);
+  }
+  return { T: state.T, yMax: niceMax(yMax * 1.08) };
+}
+
+function niceMax(v) {
+  const steps = [5, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 300, 400, 500, 1000];
+  return steps.find((s) => s >= v) ?? Math.ceil(v / 100) * 100;
+}
+
+function stepPath(series, x, y, tEnd) {
+  if (!series.length) return "";
+  let d = `M${x(0).toFixed(1)},${y(series[0].n).toFixed(1)}`;
+  for (let i = 1; i < series.length; i++) {
+    d += `H${x(series[i].t).toFixed(1)}V${y(series[i].n).toFixed(1)}`;
+  }
+  d += `H${x(tEnd).toFixed(1)}`;
+  return d;
+}
+
+function el(tag, attrs = {}, parent) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (parent) parent.append(e);
+  return e;
+}
+
+function drawChart(side, sc) {
+  const svg = side.chart;
+  const W = Math.max(200, svg.clientWidth || 560);
+  const H = 136;
+  const padL = 30;
+  const padR = 8;
+  const padT = 6;
+  const padB = 18;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+  const x = (t) => padL + (Math.min(t, sc.T) / sc.T) * (W - padL - padR);
+  const y = (n) => padT + (1 - n / sc.yMax) * (H - padT - padB);
+  const caps = sideCaps(side);
+
+  // grid and axes
+  const ticksY = [0, sc.yMax];
+  if (caps.cap !== null && caps.cap < sc.yMax * 0.85 && caps.cap > sc.yMax * 0.12) ticksY.push(caps.cap);
+  else if (sc.yMax >= 20) ticksY.push(Math.round(sc.yMax / 2));
+  for (const v of ticksY) {
+    el("line", { x1: padL, x2: W - padR, y1: y(v), y2: y(v), class: v === 0 ? "baseline" : "gridline" }, svg);
+    el("text", { x: padL - 6, y: y(v) + 4, "text-anchor": "end" }, svg).textContent = v;
+  }
+  const stepS = sc.T > 40000 ? 10 : sc.T > 16000 ? 5 : sc.T > 6000 ? 2 : 1;
+  for (let s = 0; s * 1000 <= sc.T; s += stepS) {
+    el("text", { x: x(s * 1000), y: H - 3, "text-anchor": s === 0 ? "start" : "middle" }, svg).textContent = `${s} s`;
+  }
+
+  if (!side.run) {
+    side.chartParts = null;
+    return;
+  }
+  const m = modelOf(side.run);
+  const clipId = `clip-${side.key}`;
+  const defs = el("defs", {}, svg);
+  const clip = el("clipPath", { id: clipId }, defs);
+  const clipRect = el("rect", { x: 0, y: 0, width: x(0), height: H }, clip);
+
+  const tEnd = Math.max(m.duration, 0);
+  const path = stepPath(m.db, x, y, tEnd);
+  el("path", { d: path, class: "series ghost" }, svg);
+  const g = el("g", { "clip-path": `url(#${clipId})` }, svg);
+  el("path", { d: `${path}V${y(0)}H${x(0)}Z`, class: "area" }, g);
+  const showSlots = peakUntil(m.deadHeld) > 0;
+  if (showSlots) el("path", { d: stepPath(m.slots, x, y, tEnd), class: "slots" }, g);
+  el("path", { d: path, class: "series" }, g);
+
+  // cap
+  if (caps.cap !== null) {
+    el("line", { x1: padL, x2: W - padR, y1: y(caps.cap), y2: y(caps.cap), class: "cap" }, svg);
+    el("text", { x: W - padR, y: y(caps.cap) - 4, "text-anchor": "end" }, svg).textContent = caps.enforced
+      ? `cap ${caps.cap}`
+      : `proposed cap ${caps.cap} (not enforced)`;
+  }
+  // marks (a server killed)
+  for (const mk of m.marks ?? []) {
+    const t = Date.parse(mk.ts) - m.t0;
+    el("line", { x1: x(t), x2: x(t), y1: padT, y2: H - padB, class: "mark" }, svg);
+    el("text", { x: x(t) + 4, y: padT + 10 }, svg).textContent = mk.label ?? mk.kind;
+  }
+  side.chartKey.hidden = !showSlots;
+  const cursor = el("line", { x1: x(0), x2: x(0), y1: padT, y2: H - padB, class: "cursor" }, svg);
+  const hover = el("line", { x1: 0, x2: 0, y1: padT, y2: H - padB, class: "hover", visibility: "hidden" }, svg);
+  side.chartParts = { x, y, clipRect, cursor, hover, W, padL, padR };
+}
+
+function hoverChart(side, ev) {
+  const p = side.chartParts;
+  if (!p || !side.run) return;
+  const rect = side.chart.getBoundingClientRect();
+  const px = ((ev.clientX - rect.left) / rect.width) * p.W;
+  const t = ((px - p.padL) / (p.W - p.padL - p.padR)) * state.T;
+  if (t < 0 || t > state.T) return;
+  const m = modelOf(side.run);
+  const n = valueAt(m.db, t);
+  p.hover.setAttribute("x1", px);
+  p.hover.setAttribute("x2", px);
+  p.hover.setAttribute("visibility", "visible");
+  side.tip.hidden = false;
+  side.tip.textContent = `${fmtS(t)} · ${n} running`;
+  const left = Math.min(rect.width - 120, Math.max(0, ev.clientX - rect.left + 8));
+  side.tip.style.left = `${left}px`;
+}
+
+// ---------- teams ----------
+function teamNames() {
+  const names = new Set();
+  for (const side of Object.values(state.sides)) {
+    if (!side) continue;
+    for (const t of Object.keys(sideCaps(side).teamCaps)) names.add(t);
+  }
+  if (!names.size) {
+    for (const side of Object.values(state.sides)) {
+      if (side?.run) for (const t of Object.keys(modelOf(side.run).teamSeries)) names.add(t);
+    }
+  }
+  return [...names];
+}
+
+function buildTeams(side) {
+  side.teams.replaceChildren();
+  side.teamRows = {};
+  const caps = sideCaps(side);
+  for (const team of teamNames()) {
+    let scale = caps.teamCaps[team] ?? 1;
+    for (const s of Object.values(state.sides)) {
+      if (s?.run) scale = Math.max(scale, peakUntil(modelOf(s.run).teamSeries[team] ?? []));
+      const c = s ? sideCaps(s).teamCaps[team] : undefined;
+      if (c !== undefined) scale = Math.max(scale, c);
+    }
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = team;
+    const track = document.createElement("div");
+    track.className = "track";
+    const fill = document.createElement("div");
+    fill.className = "fill";
+    const peakfill = document.createElement("div");
+    peakfill.className = "peakfill";
+    peakfill.title = "highest so far";
+    track.append(peakfill, fill);
+    const cap = caps.teamCaps[team];
+    if (cap !== undefined) {
+      const mark = document.createElement("div");
+      mark.className = "capmark";
+      mark.style.left = `calc(${(cap / scale) * 100}% - 1px)`;
+      mark.title = caps.enforced ? `team cap ${cap}` : `proposed team cap ${cap}, not enforced`;
+      track.append(mark);
+    }
+    const num = document.createElement("div");
+    num.className = "num";
+    side.teams.append(name, track, num);
+    side.teamRows[team] = { fill, peakfill, num, scale, cap, value: -1, peak: -1 };
+  }
+}
+
+// ---------- per-frame update ----------
+function updateSide(side, t, withTiles) {
+  const p = side.chartParts;
+  if (p) {
+    const xt = p.x(t);
+    p.clipRect.setAttribute("width", xt);
+    p.cursor.setAttribute("x1", xt);
+    p.cursor.setAttribute("x2", xt);
+  }
+  if (!side.run) return;
+  const m = modelOf(side.run);
+  for (const d of side.dots) {
+    const c = m.clients.get(d.id);
+    setDot(d, clientState(c, t), c);
+  }
+  for (const [team, row] of Object.entries(side.teamRows ?? {})) {
+    const series = m.teamSeries[team] ?? [];
+    const pk = peakUntil(series, t);
+    if (pk !== row.peak) {
+      row.peak = pk;
+      row.peakfill.style.width = `${Math.min(100, (pk / row.scale) * 100)}%`;
+      row.peakfill.classList.toggle("over", row.cap !== undefined && pk > row.cap);
+    }
+    const v = valueAt(series, t);
+    if (v === row.value) continue;
+    row.value = v;
+    row.fill.style.width = `${Math.min(100, (v / row.scale) * 100)}%`;
+    row.fill.classList.toggle("over", row.cap !== undefined && v > row.cap);
+    row.num.innerHTML = `<b>${v}</b> / ${row.cap ?? "–"}${sideCaps(side).enforced ? "" : "*"}`;
+    row.num.title = `running now ${v}, highest so far ${pk}, cap ${row.cap ?? "none"}`;
+  }
+  if (withTiles) updateTiles(side, t);
+}
+
+function updateTiles(side, t) {
+  const m = modelOf(side.run);
+  const caps = sideCaps(side);
+  const s = summarize(m, t, caps);
+  const T = side.tiles;
+  T.ok.innerHTML = `${s.ok} <small>of ${s.issued}</small>`;
+  T.okSub.textContent = s.successRate === null ? "no call finished yet" : `${pct(s.successRate)} of finished calls`;
+  T.fail.textContent = s.failed;
+  const parts = [];
+  if (s.failedBy.error) parts.push(`${s.failedBy.error} query timeout or error`);
+  if (s.failedBy.busy) parts.push(`${s.failedBy.busy} busy after retries`);
+  if (s.failedBy.lost) parts.push(`${s.failedBy.lost} lost with a server`);
+  T.failSub.textContent = parts.length ? parts.join(" · ") : "none so far";
+  T.peak.innerHTML = `${s.peak} <small>${caps.cap !== null ? `/ cap ${caps.cap}` : ""}</small>`;
+  if (caps.cap === null) T.peakSub.textContent = "no cap configured";
+  else if (s.overCap)
+    T.peakSub.innerHTML = `<span class="bad">▲ ${(s.peak / caps.cap).toFixed(1)}× the ${caps.enforced ? "" : "proposed "}cap</span>`;
+  else T.peakSub.innerHTML = `<span class="good">✓ never above the cap</span>`;
+  T.lat.textContent = fmtS(s.latencyP95);
+  T.latSub.textContent = s.latencyP50 === null ? "first request to success" : `p50 ${fmtS(s.latencyP50)} · incl. waits, retries`;
+
+  const hi =
+    s.high.calls > 0
+      ? `High priority p95 <b>${fmtS(s.high.latencyP95)}</b> (${s.high.ok} of ${s.high.calls} ok)`
+      : "No high-priority calls";
+  const qw = s.queueWaitP50 === null ? "no admission queue" : `<b>${fmtS(s.queueWaitP50)} / ${fmtS(s.queueWaitP95)}</b>`;
+  const inv = side.run.invalid ? ` · <span class="warn">${side.run.invalid} invalid lines skipped</span>` : "";
+  const teamNote = caps.enforced ? "" : " · *proposed team caps, not enforced; pale bar = highest so far";
+  side.details.innerHTML =
+    `Queue wait p50/p95 ${qw} · exec p50/p95 <b>${fmtS(s.execP50)} / ${fmtS(s.execP95)}</b> · ${hi}${teamNote}${inv}`;
+}
+
+function layout() {
+  for (const side of Object.values(state.sides)) if (side) describeSide(side);
+  let T = 1000;
+  for (const side of Object.values(state.sides)) if (side?.run) T = Math.max(T, modelOf(side.run).duration);
+  if (LIVE) T = Math.max(15000, T, state.t * 1.15);
+  state.T = Math.ceil(T / 500) * 500;
+  $("#scrub").max = String(state.T);
+  const sc = scales();
+  for (const side of Object.values(state.sides)) {
+    if (!side) continue;
+    buildDots(side);
+    drawChart(side, sc);
+    buildTeams(side);
+  }
+  captions();
+  render(true);
+}
+
+function captions() {
+  const m = state.manifest;
+  if (!m) return;
+  if (m.title) $("#title").textContent = m.title;
+  const entries = Object.values(state.sides)
+    .filter((s) => s?.run)
+    .map((s) => s.run.entry);
+  const backends = [...new Set(entries.map((e) => e.backend?.description).filter(Boolean))];
+  const policies = [...new Set(entries.map((e) => e.client_policy?.description).filter(Boolean))];
+  const same = entries.length === 2 && entries[0].clients === entries[1].clients;
+  let text = "Each dot is a simulated client, not an LLM agent. ";
+  if (same) text += "Both sides replay the same burst. ";
+  if (policies.length) text += `Clients: ${policies.join("; ")}. `;
+  if (backends.length) text += `Database: ${backends.join("; ")}.`;
+  $("#caption").textContent = text;
+  const badge = $("#badge");
+  badge.hidden = !m.synthetic && !LIVE;
+  badge.textContent = m.synthetic
+    ? LIVE ? "Live simulation, not measured" : "Synthetic fixture, not measured"
+    : "Live";
+  badge.title = m.note ?? "";
+}
+
+function render(force = false) {
+  const now = performance.now();
+  const withTiles = force || now - state.lastTiles > 100;
+  if (withTiles) state.lastTiles = now;
+  for (const side of Object.values(state.sides)) if (side) updateSide(side, state.t, withTiles);
+  $("#clock").textContent = `${(state.t / 1000).toFixed(1)} s / ${(state.T / 1000).toFixed(1)} s`;
+  $("#scrub").value = String(Math.round(state.t));
+  $("#play").textContent = state.playing ? "❚❚" : "▶";
+  $("#play").setAttribute("aria-label", state.playing ? "Pause" : "Play");
+}
+
+function frame(now) {
+  const dt = state.lastFrame ? now - state.lastFrame : 0;
+  state.lastFrame = now;
+  if (LIVE && state.following && state.live?.started_at) {
+    state.t = Math.max(0, Date.now() - Date.parse(state.live.started_at));
+    if (state.t > state.T * 0.92) layout();
+  } else if (state.playing) {
+    state.t = Math.min(state.T, state.t + dt * state.speed);
+    if (state.t >= state.T) state.playing = false;
+  }
+  if (LIVE) rebuildDirty();
+  render();
+  requestAnimationFrame(frame);
+}
+
+// ---------- controls ----------
+$("#play").addEventListener("click", () => {
+  if (LIVE && state.following) {
+    state.following = false;
+    state.playing = false;
+    $("#golive").hidden = false;
+  } else {
+    if (state.t >= state.T) state.t = 0;
+    state.playing = !state.playing;
+  }
+  render(true);
+});
+$("#restart").addEventListener("click", () => {
+  state.following = false;
+  if (LIVE) $("#golive").hidden = false;
+  state.t = 0;
+  state.playing = true;
+  render(true);
+});
+$("#scrub").addEventListener("input", (e) => {
+  state.following = false;
+  if (LIVE) $("#golive").hidden = false;
+  state.t = Number(e.target.value);
+  render(true);
+});
+for (const b of document.querySelectorAll(".seg button")) {
+  b.classList.toggle("on", Number(b.dataset.speed) === state.speed);
+  b.addEventListener("click", () => {
+    state.speed = Number(b.dataset.speed);
+    for (const o of document.querySelectorAll(".seg button")) o.classList.toggle("on", o === b);
+  });
+}
+document.addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLInputElement && e.target.type !== "range") return;
+  if (e.key === " ") {
+    e.preventDefault();
+    $("#play").click();
+  } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    if (e.target === $("#scrub")) return;
+    state.following = false;
+    state.t = Math.max(0, Math.min(state.T, state.t + (e.key === "ArrowRight" ? 500 : -500)));
+    render(true);
+  }
+});
+let resizeTimer;
+addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(layout, 150);
+});
+
+// ---------- live ----------
+let rebuildAt = 0;
+function rebuildDirty() {
+  const now = performance.now();
+  if (now - rebuildAt < 250) return;
+  let any = false;
+  for (const side of Object.values(state.sides)) if (side?.run?.dirty) any = true;
+  if (!any) return;
+  rebuildAt = now;
+  layout();
+}
+
+function startLive() {
+  $("#live-controls").hidden = false;
+  const n = $("#n");
+  n.addEventListener("input", () => ($("#n-out").textContent = n.value));
+  $("#burst").addEventListener("click", async () => {
+    await post("/api/burst", { clients: Number(n.value) });
+  });
+  $("#kill").addEventListener("click", async () => {
+    await post("/api/kill", {});
+  });
+  $("#golive").addEventListener("click", () => {
+    state.following = true;
+    $("#golive").hidden = true;
+  });
+  const es = new EventSource("/api/stream");
+  es.addEventListener("manifest", (ev) => {
+    const { manifest, live } = JSON.parse(ev.data);
+    state.manifest = manifest;
+    state.live = live;
+    state.runs.clear();
+    for (const entry of manifest.runs) {
+      state.runs.set(entry.id, { entry, events: [], clientMap: [], invalid: 0, model: null, dirty: true });
+    }
+    const [l, r] = manifest.default_pair ?? [];
+    state.sides.left.run = state.runs.get(l) ?? null;
+    state.sides.right.run = state.runs.get(r) ?? null;
+    state.following = true;
+    $("#golive").hidden = true;
+    $("#burst").disabled = !live.can_burst;
+    $("#kill").disabled = !live.can_kill || !manifest.runs.length;
+    $("#burst").title = live.can_burst ? "" : "No burst command is configured for this source";
+    layout();
+  });
+  es.addEventListener("line", (ev) => {
+    const { run, kind, line } = JSON.parse(ev.data);
+    const r = state.runs.get(run);
+    if (!r) return;
+    if (kind === "client") {
+      r.clientMap.push(JSON.parse(line));
+    } else {
+      const res = parseJsonl(line);
+      r.events.push(...res.events);
+      r.invalid += res.errors.length;
+    }
+    r.dirty = true;
+  });
+  es.addEventListener("error", () => {
+    $("#badge").hidden = false;
+    $("#badge").textContent = "Live stream disconnected, retrying";
+  });
+}
+
+async function post(path, body) {
+  const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) console.warn(`${path}: HTTP ${res.status} ${await res.text()}`);
+}
+
+// ---------- start ----------
+async function main() {
+  state.sides.left = makeSide("left");
+  state.sides.right = makeSide("right");
+  if (LIVE) {
+    startLive();
+    requestAnimationFrame(frame);
+    return;
+  }
+  try {
+    state.manifest = await loadManifest();
+  } catch (e) {
+    $("#left").innerHTML = `<p class="error">Could not load a manifest: ${esc(e.message)}. Serve the dashboard folder over HTTP (see dashboard/README.md).</p>`;
+    console.error(e);
+    return;
+  }
+  const [dl, dr] = state.manifest.default_pair ?? [state.manifest.runs[0]?.id, state.manifest.runs[1]?.id];
+  fillSelect(state.sides.left);
+  fillSelect(state.sides.right);
+  await Promise.all([
+    setSideRun(state.sides.left, params.get("left") ?? dl),
+    setSideRun(state.sides.right, params.get("right") ?? dr),
+  ]);
+  if (params.has("t")) state.t = Math.min(state.T, Number(params.get("t")) * 1000);
+  state.playing = params.get("play") === "1";
+  render(true);
+  requestAnimationFrame(frame);
+}
+
+main();

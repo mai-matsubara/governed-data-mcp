@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- The run this page shows by default. Real benchmark runs: point this at their manifest
+       (or open the page with ?manifest=path). -->
+  <meta name="manifest" content="../fixtures/synthetic/manifest.json">
+  <title>Fleet admission: the same burst, side by side</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="titles">
+      <h1 id="title">The same burst, with and without fleet admission</h1>
+      <p class="caption" id="caption">Each dot is a simulated client sending fixed read-only query calls through the server. They are not LLM agents.</p>
+    </div>
+    <div class="top-right">
+      <span class="badge" id="badge" hidden></span>
+      <button class="icon-btn" id="theme" type="button" aria-label="Switch light and dark">◐</button>
+    </div>
+  </header>
+
+  <div class="legend" aria-label="Legend">
+    <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot s-idle"/></svg>Idle</span>
+    <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="4.2" class="dot s-waiting"/></svg>Waiting for a slot or a retry</span>
+    <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot s-running"/></svg>Running on the database</span>
+    <span class="lg"><svg width="12" height="12"><circle cx="6" cy="6" r="5" class="dot s-done"/></svg>Last call succeeded</span>
+    <span class="lg"><svg width="12" height="12"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5" class="dot s-failed"/></svg>Last call failed (timed out)</span>
+    <span class="lg"><svg width="14" height="14"><circle cx="7" cy="7" r="4.5" class="dot s-done"/><circle cx="7" cy="7" r="6.4" class="hi-ring"/></svg>High priority</span>
+  </div>
+
+  <main class="sides">
+    <section class="side" id="left"></section>
+    <section class="side" id="right"></section>
+  </main>
+
+  <footer class="transport">
+    <button class="btn primary" id="play" type="button" aria-label="Play">▶</button>
+    <button class="btn" id="restart" type="button" aria-label="Restart">↺</button>
+    <span class="clock" id="clock">0.0 s</span>
+    <input type="range" id="scrub" min="0" max="1000" value="0" step="1" aria-label="Time">
+    <div class="seg" role="group" aria-label="Speed">
+      <button type="button" data-speed="1" class="on">1×</button>
+      <button type="button" data-speed="4">4×</button>
+    </div>
+    <div class="live-controls" id="live-controls" hidden>
+      <label class="clients">Clients <input type="range" id="n" min="10" max="100" step="10" value="100"> <output id="n-out">100</output></label>
+      <button class="btn primary" id="burst" type="button">Start burst</button>
+      <button class="btn" id="kill" type="button">Kill one server</button>
+      <button class="btn" id="golive" type="button" hidden>Back to live</button>
+    </div>
+  </footer>
+
+  <template id="side-tpl">
+    <div class="side-head">
+      <div>
+        <h2 class="run-title"></h2>
+        <p class="run-sub"></p>
+      </div>
+      <select class="run-select" aria-label="Run"></select>
+    </div>
+    <div class="row">
+      <svg class="grid" viewBox="0 0 200 200" role="img"></svg>
+      <div class="tiles">
+        <div class="tile"><div class="t-label">Succeeded</div><div class="t-value v-ok">–</div><div class="t-sub s-ok"></div></div>
+        <div class="tile"><div class="t-label">Timed out or failed</div><div class="t-value v-fail">–</div><div class="t-sub s-fail"></div></div>
+        <div class="tile"><div class="t-label">Peak on database</div><div class="t-value v-peak">–</div><div class="t-sub s-peak"></div></div>
+        <div class="tile"><div class="t-label">p95 latency per call</div><div class="t-value v-lat">–</div><div class="t-sub s-lat"></div></div>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <div class="chart-title">Queries running on the database <span class="chart-key" hidden><svg width="18" height="8"><line x1="0" y1="4" x2="18" y2="4" class="key-slots"/></svg>slots held, including a dead server's until its lease runs out</span></div>
+      <svg class="chart" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+      <div class="tip" hidden></div>
+    </div>
+    <div class="teams"></div>
+    <p class="details"></p>
+  </template>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
