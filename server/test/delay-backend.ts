@@ -13,6 +13,7 @@ export class DelayBackend implements Backend {
   inFlight = 0;
   peak = 0;
   started = 0;
+  private together: { n: number; all: Promise<void>; arrived: () => void } | null = null;
   private readonly teamInFlight = new Map<string, number>();
   readonly teamPeak = new Map<string, number>();
 
@@ -26,8 +27,23 @@ export class DelayBackend implements Backend {
     this.inFlight = 0;
     this.peak = 0;
     this.started = 0;
+    this.together = null;
     this.teamInFlight.clear();
     this.teamPeak.clear();
+  }
+
+  /**
+   * Until the next reset, queries stay on the database until `n` of them have started, or for `maxMs`
+   * if something keeps them out. The peak then shows whether anything limits them, not how fast this
+   * machine can send them.
+   */
+  holdUntilStarted(n: number, maxMs: number) {
+    let arrived = () => {};
+    const all = new Promise<void>((r) => {
+      arrived = r;
+      setTimeout(r, maxMs).unref();
+    });
+    this.together = { n, all, arrived };
   }
 
   async runner(principal: Principal, _role: RolePolicy, _scopeKey: string): Promise<Runner> {
@@ -39,7 +55,10 @@ export class DelayBackend implements Backend {
       const t = (this.teamInFlight.get(team) ?? 0) + 1;
       this.teamInFlight.set(team, t);
       this.teamPeak.set(team, Math.max(this.teamPeak.get(team) ?? 0, t));
+      const together = this.together;
+      if (together && this.started >= together.n) together.arrived();
       try {
+        await together?.all;
         await new Promise((r) => setTimeout(r, this.delayMs));
         return out;
       } finally {

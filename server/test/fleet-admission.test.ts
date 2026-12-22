@@ -72,8 +72,9 @@ interface Burst {
 }
 
 /** All callers send one query at once, spread round-robin over the servers. */
-async function burst(services: Service[], db: DelayBackend): Promise<Burst> {
+async function burst(services: Service[], db: DelayBackend, prepare = () => {}): Promise<Burst> {
   db.reset();
+  prepare();
   const results = await Promise.all(callers.map((p, i) => services[i % services.length]!.query(p, "SELECT 1 AS x")));
   return { results, peak: db.peak, teamPeak: Object.fromEntries(db.teamPeak) };
 }
@@ -156,12 +157,13 @@ describe.each(setups)("fleet admission: $name", (setup) => {
   });
 
   it("without admission (as before ADR 0014) the burst runs far past every cap", async () => {
-    const b = await burst(without, db);
+    // The queries wait for each other: on a loaded machine the first ones would otherwise be done before
+    // the last ones arrive. With a cap they would never all get in, and the peak would stay at the cap.
+    const b = await burst(without, db, () => db.holdUntilStarted(callers.length, 10_000));
     report(`${setup.name}, no admission`, b);
-    // Usually all 60 at once; the quota transactions before the queries can spread the starts a bit.
-    expect(b.peak).toBeGreaterThan(2 * GLOBAL_CAP);
-    for (const team of TEAMS) expect(b.teamPeak[team]).toBeGreaterThan(TEAM_CAPS[team]!);
-  });
+    expect(b.peak).toBe(callers.length);
+    for (const team of TEAMS) expect(b.teamPeak[team]).toBe(CALLS_PER_TEAM);
+  }, 30_000);
 
   it(`with admission at most ${GLOBAL_CAP} queries run on the database at once`, () => {
     expect(first.peak).toBeLessThanOrEqual(GLOBAL_CAP);
