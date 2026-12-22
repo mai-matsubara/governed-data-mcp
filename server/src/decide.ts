@@ -14,7 +14,11 @@ export type ReasonCode =
   | "AGGREGATE_ONLY_NOT_AGGREGATED"
   | "AGGREGATE_ONLY_COMPLEX_QUERY"
   | "SMALL_GROUP"
-  | "QUERY_FAILED";
+  | "QUERY_FAILED"
+  // No database slot (ADR 0014): retryable, not a policy decision.
+  | "FLEET_BUSY"
+  | "TEAM_BUSY"
+  | "LEASE_LOST";
 
 export interface Reason {
   code: ReasonCode;

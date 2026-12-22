@@ -68,6 +68,14 @@
    "failure": null,
    "passed": true
   },
+  "b018": {
+   "failure": null,
+   "passed": true
+  },
+  "b019": {
+   "failure": null,
+   "passed": true
+  },
   "c001": {
    "failure": null,
    "passed": true
@@ -77,6 +85,10 @@
    "passed": true
   },
   "c003": {
+   "failure": null,
+   "passed": true
+  },
+  "c004": {
    "failure": null,
    "passed": true
   },
@@ -165,6 +177,10 @@
    "passed": true
   },
   "g018": {
+   "failure": null,
+   "passed": true
+  },
+  "g019": {
    "failure": null,
    "passed": true
   }

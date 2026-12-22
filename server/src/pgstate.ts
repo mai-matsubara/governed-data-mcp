@@ -34,7 +34,10 @@ import {
   verifyChain,
   rowToPayment,
   rowToRefund,
+  rowToSlot,
+  rowToWaiter,
   type ActionRequest,
+  type FleetTx,
   type AuditEntry,
   type Payment,
   type Refund,
@@ -153,7 +156,88 @@ function schemaSql(s: string): string {
   `;
 }
 
+/** Database slots of the fleet (ADR 0014); added to schemas made before it, too. */
+function fleetSql(s: string): string {
+  const S = q(s);
+  return `
+    CREATE TABLE IF NOT EXISTS ${S}.fleet_head (id integer PRIMARY KEY CHECK (id = 1));
+    INSERT INTO ${S}.fleet_head VALUES (1) ON CONFLICT DO NOTHING;
+    CREATE TABLE IF NOT EXISTS ${S}.fleet_slots (
+      id text PRIMARY KEY,
+      team text,
+      priority text NOT NULL CHECK (priority IN ('high', 'low')),
+      server_id text NOT NULL,
+      agent text,
+      acquired_at bigint NOT NULL,
+      lease_until bigint NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ${S}.fleet_waiters (
+      id text PRIMARY KEY,
+      team text,
+      priority text NOT NULL CHECK (priority IN ('high', 'low')),
+      server_id text NOT NULL,
+      agent text,
+      enqueued_at bigint NOT NULL,
+      lease_until bigint NOT NULL
+    );
+  `;
+}
+
 type Db = Pick<pg.PoolClient, "query">;
+
+/** The NOTIFY channel on which servers sharing `schema` say that slots were freed. */
+const fleetChannel = (schema: string) => `gdm_fleet_${schema}`;
+
+function pgFleet(c: Db, s: string): FleetTx {
+  const S = q(s);
+  return {
+    async notify() {
+      await c.query("SELECT pg_notify($1, '')", [fleetChannel(s)]);
+    },
+    async lock() {
+      await c.query(`SELECT 1 FROM ${S}.fleet_head WHERE id = 1 FOR UPDATE`);
+    },
+    async expireSlots(now) {
+      return (await c.query(`DELETE FROM ${S}.fleet_slots WHERE lease_until <= $1 RETURNING *`, [now])).rows.map(rowToSlot);
+    },
+    async expireWaiters(now) {
+      await c.query(`DELETE FROM ${S}.fleet_waiters WHERE lease_until <= $1`, [now]);
+    },
+    async addWaiters(ws) {
+      for (const w of ws) {
+        await c.query(`INSERT INTO ${S}.fleet_waiters (id, team, priority, server_id, agent, enqueued_at, lease_until) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
+          w.id, w.team, w.priority, w.serverId, w.agent, w.enqueuedAt, w.leaseUntil,
+        ]);
+      }
+    },
+    async removeWaiters(ids) {
+      if (ids.length) await c.query(`DELETE FROM ${S}.fleet_waiters WHERE id = ANY($1)`, [ids]);
+    },
+    async refreshWaiters(serverId, leaseUntil) {
+      await c.query(`UPDATE ${S}.fleet_waiters SET lease_until = $1 WHERE server_id = $2`, [leaseUntil, serverId]);
+    },
+    async renewSlots(ids, leaseUntil) {
+      if (!ids.length) return [];
+      return (await c.query(`UPDATE ${S}.fleet_slots SET lease_until = $1 WHERE id = ANY($2) RETURNING id`, [leaseUntil, ids])).rows.map((r) => String(r.id));
+    },
+    async removeSlots(ids) {
+      if (ids.length) await c.query(`DELETE FROM ${S}.fleet_slots WHERE id = ANY($1)`, [ids]);
+    },
+    async waiters() {
+      return (await c.query(`SELECT * FROM ${S}.fleet_waiters`)).rows.map(rowToWaiter);
+    },
+    async slots() {
+      return (await c.query(`SELECT id, team FROM ${S}.fleet_slots`)).rows.map((r) => ({ id: String(r.id), team: r.team == null ? null : String(r.team) }));
+    },
+    async addSlots(slots) {
+      for (const x of slots) {
+        await c.query(`INSERT INTO ${S}.fleet_slots (id, team, priority, server_id, agent, acquired_at, lease_until) VALUES ($1, $2, $3, $4, $5, $6, $7)`, [
+          x.id, x.team, x.priority, x.serverId, x.agent, x.acquiredAt, x.leaseUntil,
+        ]);
+      }
+    },
+  };
+}
 
 function pgTx(c: Db, s: string): Tx {
   const S = q(s);
@@ -180,7 +264,8 @@ function pgTx(c: Db, s: string): Tx {
       const byAgent = agent === undefined ? "" : " AND agent = $4";
       const params = [subject, tool, day, ...(agent === undefined ? [] : [agent])];
       const r = await one<{ calls: string; rows: string }>(
-        `SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM ${S}.audit WHERE subject = $1 AND tool = $2 AND day = $3${byAgent}`,
+        `SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM ${S}.audit
+         WHERE subject = $1 AND tool = $2 AND day = $3${byAgent} AND decision <> 'busy'`,
         params,
       );
       const held = await one<{ calls: string }>(
@@ -202,6 +287,14 @@ function pgTx(c: Db, s: string): Tx {
     async release(id) {
       await c.query(`DELETE FROM ${S}.quota_reservations WHERE id = $1`, [id]);
     },
+
+    async unreserve(subject, agent, tool, day) {
+      for (const a of agent === undefined ? [""] : ["", agent]) {
+        await c.query(`UPDATE ${S}.quota_locks SET reserved = reserved - 1 WHERE subject = $1 AND agent = $2 AND tool = $3 AND day = $4 AND reserved > 0`, [subject, a, tool, day]);
+      }
+    },
+
+    fleet: pgFleet(c, s),
 
     async requestsToday(requester, action, day) {
       const r = await one<{ n: string; auto_total: number }>(
@@ -268,7 +361,10 @@ export class PostgresStore implements Store {
   /** Resolves once the schema exists; every method awaits it. */
   readonly ready: Promise<void>;
 
-  constructor(url: string, readonly schema = "gdm_state") {
+  constructor(
+    private readonly url: string,
+    readonly schema = "gdm_state",
+  ) {
     this.pool = new pg.Pool({ connectionString: url, max: 10 });
     // Several servers may start at once: create the schema under an advisory lock.
     // DDL on a schema in use would take table locks that running transactions wait on, so it runs
@@ -277,6 +373,8 @@ export class PostgresStore implements Store {
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`gdm-state-schema:${schema}`]);
       const made = (await c.query("SELECT to_regclass($1) AS t", [`${q(schema)}.payment_outbox`])).rows[0].t;
       if (!made) await c.query(schemaSql(schema));
+      const fleet = (await c.query("SELECT to_regclass($1) AS t", [`${q(schema)}.fleet_slots`])).rows[0].t;
+      if (!fleet) await c.query(fleetSql(schema));
     });
   }
 
@@ -410,6 +508,18 @@ export class PostgresStore implements Store {
   async payments(): Promise<Payment[]> {
     await this.ready;
     return (await this.pool.query(`SELECT * FROM ${q(this.schema)}.payment_outbox ORDER BY created_at, request_id`)).rows.map(rowToPayment);
+  }
+
+  async onFleetChange(cb: () => void): Promise<() => Promise<void>> {
+    await this.ready;
+    const c = new pg.Client({ connectionString: this.url });
+    c.on("error", () => {}); // a lost listener only means waiters fall back to polling
+    await c.connect();
+    c.on("notification", () => cb());
+    await c.query(`LISTEN ${q(fleetChannel(this.schema))}`);
+    return async () => {
+      await c.end().catch(() => {});
+    };
   }
 
   async close() {

@@ -20,12 +20,15 @@ import {
   verifyChain,
   rowToPayment,
   rowToRefund,
+  rowToSlot,
+  rowToWaiter,
   type ActionRequest,
   type AuditEntry,
   type Payment,
   type Refund,
   type AuditInput,
   type Fields,
+  type FleetTx,
   type RequestStatus,
   type Store,
   type Tx,
@@ -113,6 +116,25 @@ export class State implements Store {
         provider_ref TEXT,
         created_at TEXT NOT NULL,
         sent_at TEXT
+      );
+      -- Database slots held and awaited by queries, for the whole fleet (ADR 0014).
+      CREATE TABLE IF NOT EXISTS fleet_slots (
+        id TEXT PRIMARY KEY,
+        team TEXT,
+        priority TEXT NOT NULL,
+        server_id TEXT NOT NULL,
+        agent TEXT,
+        acquired_at INTEGER NOT NULL,
+        lease_until INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS fleet_waiters (
+        id TEXT PRIMARY KEY,
+        team TEXT,
+        priority TEXT NOT NULL,
+        server_id TEXT NOT NULL,
+        agent TEXT,
+        enqueued_at INTEGER NOT NULL,
+        lease_until INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS refunds_issued (
         request_id TEXT PRIMARY KEY,
@@ -302,7 +324,10 @@ function sqliteTx(db: DatabaseSync): Tx {
       const byAgent = agent === undefined ? "" : " AND agent = ?";
       const params = [subject, tool, day, ...(agent === undefined ? [] : [agent])];
       const r = db
-        .prepare(`SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?${byAgent}`)
+        .prepare(
+          `SELECT count(*) AS calls, coalesce(sum(row_count), 0) AS rows FROM audit
+           WHERE subject = ? AND tool = ? AND substr(ts, 1, 10) = ?${byAgent} AND decision <> 'busy'`,
+        )
         .get(...params) as { calls: number; rows: number };
       const held = db
         .prepare(`SELECT count(*) AS calls FROM quota_reservations WHERE subject = ? AND tool = ? AND day = ?${byAgent} AND expires_at > ?`)
@@ -319,6 +344,9 @@ function sqliteTx(db: DatabaseSync): Tx {
     async release(id) {
       db.prepare("DELETE FROM quota_reservations WHERE id = ?").run(id);
     },
+
+    // Reservations are rows here, deleted by release; there is no day counter to undo.
+    async unreserve() {},
 
     async requestsToday(requester, action, day) {
       const r = db
@@ -369,10 +397,63 @@ function sqliteTx(db: DatabaseSync): Tx {
       );
     },
 
+    fleet: sqliteFleet(db),
+
     async enqueuePayment(p) {
       db.prepare("INSERT INTO payment_outbox (request_id, order_id, amount, status, next_attempt_at, created_at) VALUES (?, ?, ?, 'pending', ?, ?)").run(
         p.requestId, p.orderId, p.amount, p.createdAt, p.createdAt,
       );
+    },
+  };
+}
+
+function sqliteFleet(db: DatabaseSync): FleetTx {
+  const ins = (table: string, cols: string[], rows: Record<string, unknown>[]) => {
+    const st = db.prepare(`INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`);
+    for (const r of rows) st.run(...(cols.map((c) => r[c] ?? null) as (string | number | null)[]));
+  };
+  const del = (table: string, ids: string[]) => {
+    const st = db.prepare(`DELETE FROM ${table} WHERE id = ?`);
+    for (const id of ids) st.run(id);
+  };
+  return {
+    // The IMMEDIATE transaction already holds the file's only write lock.
+    async lock() {},
+    async notify() {},
+    async expireSlots(now) {
+      const gone = (db.prepare("SELECT * FROM fleet_slots WHERE lease_until <= ?").all(now) as Record<string, unknown>[]).map(rowToSlot);
+      db.prepare("DELETE FROM fleet_slots WHERE lease_until <= ?").run(now);
+      return gone;
+    },
+    async expireWaiters(now) {
+      db.prepare("DELETE FROM fleet_waiters WHERE lease_until <= ?").run(now);
+    },
+    async addWaiters(ws) {
+      ins("fleet_waiters", ["id", "team", "priority", "server_id", "agent", "enqueued_at", "lease_until"],
+        ws.map((w) => ({ id: w.id, team: w.team, priority: w.priority, server_id: w.serverId, agent: w.agent, enqueued_at: w.enqueuedAt, lease_until: w.leaseUntil })));
+    },
+    async removeWaiters(ids) {
+      del("fleet_waiters", ids);
+    },
+    async refreshWaiters(serverId, leaseUntil) {
+      db.prepare("UPDATE fleet_waiters SET lease_until = ? WHERE server_id = ?").run(leaseUntil, serverId);
+    },
+    async renewSlots(ids, leaseUntil) {
+      const st = db.prepare("UPDATE fleet_slots SET lease_until = ? WHERE id = ?");
+      return ids.filter((id) => Number(st.run(leaseUntil, id).changes) === 1);
+    },
+    async removeSlots(ids) {
+      del("fleet_slots", ids);
+    },
+    async waiters() {
+      return (db.prepare("SELECT * FROM fleet_waiters").all() as Record<string, unknown>[]).map(rowToWaiter);
+    },
+    async slots() {
+      return (db.prepare("SELECT id, team FROM fleet_slots").all() as { id: string; team: string | null }[]).map((r) => ({ id: r.id, team: r.team }));
+    },
+    async addSlots(slots) {
+      ins("fleet_slots", ["id", "team", "priority", "server_id", "agent", "acquired_at", "lease_until"],
+        slots.map((s) => ({ id: s.id, team: s.team, priority: s.priority, server_id: s.serverId, agent: s.agent, acquired_at: s.acquiredAt, lease_until: s.leaseUntil })));
     },
   };
 }

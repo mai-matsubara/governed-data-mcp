@@ -2,8 +2,10 @@
  * The governed operations behind the MCP tools and the approvals CLI.
  * Every call, allowed or not, ends in exactly one audit entry.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { trace, SpanStatusCode, type Span } from "@opentelemetry/api";
+import { Admission, type Ticket } from "./admission.js";
 import type { Engine, QueryResult, TableDescription } from "./engine.js";
 import type { Reason } from "./decide.js";
 import { TOOL_NAMES, type ActionPolicy, type Principal, type ToolName } from "./policy.js";
@@ -48,17 +50,32 @@ export interface ServiceReason {
 }
 
 export interface ServiceResult {
-  decision: "allow" | "deny" | "error" | "pending" | "approved" | "rejected" | "executed";
+  decision: "allow" | "deny" | "error" | "busy" | "pending" | "approved" | "rejected" | "executed";
   reasons: ServiceReason[];
   [k: string]: unknown;
 }
 
 export interface ServiceOptions {
   now?: () => Date;
+  /**
+   * Fleet admission (ADR 0014). Default: on when the policy has a `fleet` section, with no event
+   * log. `false` turns it off.
+   */
+  admission?: Admission | false;
+  /**
+   * Benchmark only (ADR 0014): add the call's id (`request_id`, as in the fleet event log) to every
+   * query result. Off by default, so agents see the same results as before.
+   */
+  revealQueryId?: boolean;
 }
+
+/** The id of the query call being run, for the benchmark's database-call trace (config.ts). */
+export const currentQuery = new AsyncLocalStorage<{ id: string }>();
 
 export class Service {
   private readonly now: () => Date;
+  readonly admission: Admission | null;
+  private readonly revealQueryId: boolean;
 
   constructor(
     readonly engine: Engine,
@@ -66,6 +83,16 @@ export class Service {
     opts: ServiceOptions = {},
   ) {
     this.now = opts.now ?? (() => new Date());
+    this.revealQueryId = opts.revealQueryId ?? false;
+    const fleet = engine.policy.fleet?.database;
+    this.admission =
+      opts.admission === false ? null : (opts.admission ?? (fleet ? new Admission(state, fleet, { queryTimeoutMs: engine.queryTimeoutMs }) : null));
+  }
+
+  /** Team and priority of a call come from the agent's registration, never from the call. */
+  private ticket(p: Principal, requestId: string): Ticket {
+    const a = p.agent !== undefined ? this.engine.policy.agents[p.agent] : undefined;
+    return { requestId, agent: p.agent ?? null, team: a?.team ?? null, priority: a?.priority ?? "low" };
   }
 
   // ---- read tools ---------------------------------------------------------
@@ -115,8 +142,9 @@ export class Service {
     });
   }
 
-  query(p: Principal, sql: string): Promise<ServiceResult> {
-    return this.audited(p, "mcp", "query", { sql: redactSql(sql) }, async (span, hold) => {
+  async query(p: Principal, sql: string): Promise<ServiceResult> {
+    let queryId: string | undefined;
+    const result = await this.audited(p, "mcp", "query", { sql: redactSql(sql) }, async (span, hold) => {
       const role = this.engine.role(p);
       const d = this.engine.policy.defaults;
       const callLimit = role?.quotas.queries_per_day ?? d.queries_per_day;
@@ -126,6 +154,7 @@ export class Service {
       const day = this.day();
       const now = this.now().toISOString();
       const id = `Q-${randomBytes(6).toString("hex")}`;
+      queryId = id;
       const locks = (t: Tx) =>
         Promise.all([
           t.lock({ kind: "quota", subject: p.subject, tool: "query", day, callLimit }),
@@ -156,13 +185,25 @@ export class Service {
       if (refused) return refused;
 
       let r: QueryResult;
+      const adm = this.admission;
       try {
-        r = await this.engine.query(p, sql);
+        r = await currentQuery.run({ id }, () =>
+          this.engine.query(p, sql, adm ? { admit: (work, outcome) => adm.run(this.ticket(p, id), work, outcome) } : {}),
+        );
       } finally {
         hold.release = id;
       }
       span.setAttribute("gdm.query.tables", (r.analysis?.tables ?? []).join(","));
       const out: ServiceResult = { decision: r.decision, reasons: r.reasons };
+      if (r.decision === "busy") {
+        // Nothing ran: the call is not charged to the daily quota (its audit entry says busy).
+        span.setAttribute("gdm.fleet.busy", r.reasons[0]?.code ?? "");
+        hold.effect = async (t) => {
+          await t.unreserve(p.subject, p.agent, "query", day);
+          return null;
+        };
+        return Object.assign(out, { retryable: true, retryAfterMs: r.retryAfterMs });
+      }
       if (r.decision !== "allow") return out;
       // Rows are charged when the query settles, in its audit entry's transaction: what is left of
       // the budget then is what this result may use, whatever ran meanwhile (ADR 0011).
@@ -186,6 +227,7 @@ export class Service {
       };
       return out;
     });
+    return this.revealQueryId && queryId !== undefined ? { ...result, request_id: queryId } : result;
   }
 
   // ---- actions ------------------------------------------------------------

@@ -84,6 +84,14 @@ roles:
     description: Approves refunds. Reads nothing through MCP; approves through the approvals CLI.
     tables: {}
 
+  # Separate from the approver on purpose: whoever approves refunds should not also be the one reading
+  # the data about them through an agent.
+  finance_analyst:
+    description: Reads refund totals by date and reason through MCP. No single refund amounts, no other tables, no actions, no approvals.
+    tables:
+      refunds:
+        columns: { "*": deny, requested_at: allow, reason: allow, amount: aggregate_only }
+
 # Actions change something outside the data. MCP can only *request* them; a human
 # approves through the approvals CLI (never through MCP), and the requester then
 # executes with exactly the approved arguments.
@@ -112,6 +120,8 @@ agents:
     tools: [list_datasets, describe_table, query, request_action, action_status, execute_action]
     actions: [issue_refund]
     quotas: { queries_per_day: 100, rows_per_day: 500 }
+    team: support
+    priority: high
     tables:
       customers:
         columns: { "*": allow, phone: deny }
@@ -124,6 +134,7 @@ agents:
     description: Read-only reporting agent. No contact details, no names, pay only as group statistics, no actions.
     used_by_roles: [analyst, people_analyst, hr_admin]
     tools: [list_datasets, describe_table, query]
+    team: analytics
     tables:
       orders:
         columns: { "*": allow }
@@ -141,3 +152,29 @@ agents:
           manager_id: deny
           salary: aggregate_only
           performance_rating: aggregate_only
+
+  finance-reporting:
+    description: Read-only finance reporting. Refund totals by date and reason; no rows, no order or customer data, no actions.
+    used_by_roles: [finance_analyst]
+    tools: [list_datasets, describe_table, query]
+    team: finance
+    tables:
+      refunds:
+        columns: { "*": deny, requested_at: allow, reason: allow, amount: aggregate_only }
+
+# How many queries may run on the database at once (ADR 0014). This protects the database, not the
+# data: it is separate from the daily quotas above. Counted across every server that shares the
+# state. A call that finds no slot within max_wait_ms is answered "busy" (retryable) and is not
+# charged to the daily quota. Team and priority come from the agent's registration above, never
+# from the call; calls without an agent count toward the fleet cap only, at low priority.
+fleet:
+  database:
+    max_concurrent_queries: 10
+    max_wait_ms: 2000
+    retry_after_ms: 1000
+    lease_ms: 15000            # must exceed the query timeout (5 s)
+    low_priority_aging_ms: 1000
+    teams:
+      finance:   { max_concurrent_queries: 4 }
+      analytics: { max_concurrent_queries: 3 }
+      support:   { max_concurrent_queries: 3 }
