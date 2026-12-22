@@ -12,11 +12,15 @@ the audit log verifies](docs/demo.svg)
 
 <sub>Real output of `uv run gdm-demo`: MCP tool calls from two people and the approvals CLI, against the running server.</sub>
 
-**Two short videos** (click to play, no sound):
+*One agent, one person's rights (57 s, captions, no sound): a denied column, a refund that waits for approval, a changed
+amount refused. Real server replies, scripted calls.*
 
-| [![A captioned terminal session ending in an intact audit log](docs/video/policy-and-approval.jpg)](docs/video/policy-and-approval.mp4) | [![The live dashboard during a run: left without a limit, right with at most 10 queries at once](docs/video/fleet-live-run.jpg)](docs/video/fleet-live-run.mp4) |
-|---|---|
-| **One agent, one person's rights** (57 s, captions). A denied column, a refund that waits for approval, a changed amount refused. Real server replies, scripted calls. | **A hundred clients at once** (41 s). Three real servers on a laptop, first without a limit, then with one. The clients are simulated, not LLM agents; one run each. |
+https://github.com/user-attachments/assets/02674f75-f5ac-402d-b18b-6a369aa1fa1a
+
+*A hundred clients at once (41 s, no sound): three real servers on a laptop, first without a limit, then with one. The
+clients are simulated, not LLM agents; one run each.*
+
+https://github.com/user-attachments/assets/7ecd0203-b796-476a-bd27-8018f9a6bee9
 
 **[Slides: the design and the measured results in eleven pages](https://mai-matsubara.github.io/slides/governed-data-mcp/)**
 
