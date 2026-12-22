@@ -1,0 +1,13 @@
+{
+  "name": "gdm-fleet-dashboard",
+  "private": true,
+  "type": "module",
+  "description": "Replay and live view of the fleet admission event log (ADR 0014)",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "fixtures": "node fixtures/generate.mjs",
+    "validate": "node fixtures/validate.mjs fixtures/synthetic/manifest.json",
+    "live": "node live/server.mjs"
+  },
+  "engines": { "node": ">=22" }
+}
