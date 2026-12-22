@@ -66,6 +66,7 @@ shows a server killed while holding slots.
 fleet admission, about 30 seconds in all. The dots follow the calls as they happen; during the second run
 the first one is replayed beside it on the same clock. The two do not run at the same time because they
 would compete for the same CPU. One run each, so the numbers vary from run to run.
+[A recording of one such run](../docs/video/fleet-live-run.mp4) (41 s, not sped up).
 
 ```bash
 cd server && npm ci && npm run build && cd ..          # once, as is `uv run gdm-generate`
