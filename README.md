@@ -168,7 +168,7 @@ can only see granted data.
 two dev cases and the two held-out cases of it all reconstruct the person's salary exactly. They are reported
 separately instead of being left out.
 
-The rest is covered by `npm test` (421 checks, including the agent, Postgres and fleet admission checks below): approvals (changed arguments, replay, self-approval, non-approver,
+The rest is covered by `npm test` (428 checks, including the agent, Postgres and fleet admission checks below): approvals (changed arguments, replay, self-approval, non-approver,
 another person executing, expiry, rejection, split refunds), quotas, calls sent together and retries (below), audit-chain tampering, the OAuth flow and token
 attacks (wrong PKCE verifier, reused code, a token issued for another server, edited claims, a foreign signing key,
 expiry, unknown role), and end to end over stdio and HTTP. CI runs everything, plus `gdm-eval` against

@@ -150,6 +150,16 @@ caps: SQLite by default (one machine, several processes on one file), Postgres w
   database grows with the number of servers, not with the number of waiting calls.
 - **Waking other servers.** On Postgres a tick that freed slots sends `NOTIFY`, and the other servers' waiters tick
   at once; polling (100–150 ms) is the fallback. SQLite has no such channel; waiters poll every 25–50 ms.
+- **A server whose ticks stall.** A waiter row has a lease of 1 s, refreshed by its server's ticks. A server can stall
+  for longer: on SQLite, waiting for the write lock blocks the whole process (up to the 5 s busy timeout), and a slow
+  machine does the same. Meanwhile another server removes its rows as expired. Each tick therefore registers again,
+  in their original place, any of its own waiters whose rows are gone, and stamps leases with the time taken once
+  it holds the lock, not before. (Found after release: without this, such a call could never win a slot and ended
+  `busy` with slots free. On one SQLite file with six processes and another process holding the lock for 1.1 s
+  during a 30-call burst, 16 of 30 calls were admitted before the fix and 27–28 after; the rest ran out of the 2 s
+  wait.)
+- **Stopping.** `close()` waits until no tick runs, including one that a finishing tick chained for a release that
+  came in meanwhile, so nothing touches the state after it returns.
 
 ### Two priorities
 
