@@ -21,8 +21,12 @@
     </div>
     <div class="captions">
       <p class="headline" id="headline" hidden></p>
-      <p class="caption" id="caption">Each dot is a simulated client sending fixed read-only query calls through the server. They are not LLM agents.</p>
-      <p class="caption findings" id="findings" hidden></p>
+      <p class="caption" id="lede">Each dot is a simulated client sending fixed read-only query calls, not an LLM agent.</p>
+      <details class="about" id="about" hidden>
+        <summary id="about-summary">How this was measured</summary>
+        <p class="caption" id="caption"></p>
+        <p class="caption findings" id="findings" hidden></p>
+      </details>
     </div>
   </header>
 

@@ -386,6 +386,11 @@ and priority come from the agent's registration, never from the call. A call tha
 `busy` with a retry hint, nothing ran, and it is not charged to the daily quota; policy denials never wait. Slots
 are leased in the shared state, so a killed server's slots come back after the lease.
 
+[![Replay of two measured runs with 100 simulated clients: without a limit, up to 66 queries run on the database at once; with fleet admission, at most 10](dashboard/screenshots/replay.gif)](https://mai-matsubara.github.io/fleet/?play=1)
+
+*Two measured runs, replayed ([open it in the browser](https://mai-matsubara.github.io/fleet/?play=1), [how it works](dashboard/README.md)).
+Each dot is a simulated client, not an LLM agent.*
+
 Three server processes sharing Postgres state, simulated clients (no model), 8 s per run, 5 runs
 ([`reports/fleet-bench`](reports/fleet-bench/summary.md); the database work timed by each server process itself):
 

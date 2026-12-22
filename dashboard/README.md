@@ -4,9 +4,12 @@ The same burst of simulated clients against the shared database, with no fleet l
 fleet admission (right, [ADR 0014](../docs/adr/0014-fleet-admission.md)), animated side by side on one
 clock. It reads only the fleet event log (JSONL v1) and a manifest; it never talks to the database.
 
-![Replay of measured runs on the real backend: no fleet limit vs fleet admission, N = 100](screenshots/real-n100-a-vs-c-light.png)
+**[Open the replay](https://mai-matsubara.github.io/fleet/?play=1)**
 
-More screenshots (1280×720): [A-n100 vs C-n100 at the end, dark](screenshots/real-n100-a-vs-c-end-dark.png),
+![Replay of measured runs on the real backend: no fleet limit vs fleet admission, N = 100](screenshots/replay.gif)
+
+Screenshots (1280×720): [A-n100 vs C-n100 at 2.5 s, light](screenshots/real-n100-a-vs-c-light.png),
+[A-n100 vs C-n100 at the end, dark](screenshots/real-n100-a-vs-c-end-dark.png),
 [B-n100 vs B-n100-kill, light](screenshots/real-n100-b-kill-light.png) and
 [dark](screenshots/real-n100-b-kill-dark.png).
 
@@ -15,8 +18,8 @@ By default the replay shows **measured** sample runs of the benchmark
 state, 100 simulated clients, the **real backend** (no injected delay). Left A-n100 (no fleet section),
 right C-n100 (caps and two priorities); B-n100 and B-n100-kill (a server killed during the run) are in
 the run pickers. The headline line gives each run's whole-run numbers from its `run.json` (calls,
-calls per second, database exec p95, peak queries at once against the cap, failures); nothing on the
-page is typed in by hand.
+database exec p95, peak queries at once against the cap, failures); nothing on the page is typed in
+by hand. The setup and the missed criteria open under "How this was measured".
 
 The sample files are trimmed: each run keeps only the calls whose first attempt started in its
 `sample_window` (for example the first 3 s of an 8 s run, or 4–11.5 s of the 15 s kill run), with all
@@ -75,6 +78,7 @@ node dashboard/live/server.mjs --source files --manifest var/fleet/manifest.json
 | `lib/sim.js`, `lib/manifest.js` | the seeded simulation and how a run is written to disk |
 | `lib/bench.js` | adapter: a benchmark sample run (run.json, calls, traces, events) → the replay's model |
 | `bench/build-manifest.mjs` | writes `runs/manifest.json` from `reports/fleet-bench/sample-real/` and `sample/` (one preset each) and checks the numbers against `run.json` |
+| `bench/export-static.mjs` | writes the replay as a self-contained folder for static hosting |
 | `fixtures/generate.mjs` | writes `fixtures/synthetic/` (runs A, B, C, C-kill; seed 7): fallback only |
 | `fixtures/validate.mjs` | checks every line of every file a manifest lists |
 | `live/server.mjs` | static files, `/api/stream` (SSE), `/api/burst`, `/api/kill` |
@@ -140,8 +144,10 @@ dashboard nearest rank). The validator follows ADR 0014: `queued` may carry `FLE
 and `ts` may go back within a file (`finished` is written after the slot is freed, with the database end
 time), so only `seq` order is checked per file.
 
-For GitHub Pages, publish the repository root (the manifest in `dashboard/runs/` points at
-`../../reports/fleet-bench/sample-real/` and `sample/`). The live server serves `reports/fleet-bench/` for the same reason.
+For static hosting, `node dashboard/bench/export-static.mjs --out DIR` writes the page, the library files it
+uses and the real-backend runs as one self-contained folder (`--preset delay-n50` for the other preset).
+The manifest in `dashboard/runs/` points at `../../reports/fleet-bench/`, so the live server serves that
+folder too.
 
 ## How the numbers are computed
 
