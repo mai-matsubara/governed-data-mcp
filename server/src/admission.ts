@@ -340,18 +340,31 @@ export class Admission {
     const out = await this.store.write(async (tx) => {
       const f = tx.fleet;
       await f.lock();
-      const reclaimed = await f.expireSlots(now);
-      await f.expireWaiters(now);
+      // The time once the lock is held: getting it can take long (SQLite blocks the whole process
+      // while it waits), and a lease written with the earlier time could already have run out.
+      const at = this.now();
+      const reclaimed = await f.expireSlots(at);
+      await f.expireWaiters(at);
       await f.removeWaiters(remove);
       await f.removeSlots(release.map(([id]) => id));
-      await f.addWaiters(add.map((x) => ({ ...x.w, leaseUntil: now + WAITER_LEASE_MS })));
-      if (refresh) await f.refreshWaiters(this.serverId, now + WAITER_LEASE_MS);
-      const kept = new Set(await f.renewSlots(renew, now + lease));
-      const waiters = await f.waiters();
+      await f.addWaiters(add.map((x) => ({ ...x.w, leaseUntil: at + WAITER_LEASE_MS })));
+      if (refresh) await f.refreshWaiters(this.serverId, at + WAITER_LEASE_MS);
+      const kept = new Set(await f.renewSlots(renew, at + lease));
+      let waiters = await f.waiters();
+      // A call still waiting here whose row is gone: this server did not refresh it in time (its ticks
+      // stalled), so another server removed it as expired. Register it again, in its original place;
+      // otherwise it could never win a slot and would end busy with slots free.
+      const present = new Set(waiters.map((w) => w.id));
+      const lost = [...this.waiting.values()].filter((x) => x.registered && mine.has(x.w.id) && !present.has(x.w.id));
+      if (lost.length) {
+        const back = lost.map((x) => ({ ...x.w, leaseUntil: at + WAITER_LEASE_MS }));
+        await f.addWaiters(back);
+        waiters = [...waiters, ...back];
+      }
       const live = await f.slots();
-      const r = rank(waiters, live, this.caps, now, agingMs);
+      const r = rank(waiters, live, this.caps, at, agingMs);
       const won = waiters.filter((w) => r.granted.has(w.id) && mine.has(w.id));
-      const slots: Slot[] = won.map((w) => ({ id: w.id, team: w.team, priority: w.priority, serverId: this.serverId, agent: w.agent, acquiredAt: now, leaseUntil: now + lease }));
+      const slots: Slot[] = won.map((w) => ({ id: w.id, team: w.team, priority: w.priority, serverId: this.serverId, agent: w.agent, acquiredAt: at, leaseUntil: at + lease }));
       await f.addSlots(slots);
       await f.removeWaiters(won.map((w) => w.id));
       if (release.length || reclaimed.length || remove.length) await f.notify();
@@ -440,11 +453,16 @@ export class Admission {
     clearInterval(this.heartbeat);
     if (this.poll) clearTimeout(this.poll);
     this.poll = null;
-    await this.running?.catch(() => {});
-    if (this.toRelease.size || this.toRemove.size) {
+    // Wait until no tick runs: one can chain another when it ends (a release that came in meanwhile),
+    // and that one must not touch the state after close() returns. Frees what is left; a few tries
+    // only, in case the state database is gone.
+    for (let tries = 0; ; ) {
+      while (this.running) await this.running.catch(() => {});
+      if (!(this.toRelease.size || this.toRemove.size) || tries++ >= 3) break;
       this.kick();
-      await this.running;
     }
+    if (this.poll) clearTimeout(this.poll);
+    this.poll = null;
     await (await this.unsubscribe)();
     await this.events?.close();
   }
