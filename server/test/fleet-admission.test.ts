@@ -9,7 +9,7 @@
  * run). Several server processes are in fleet-processes.test.ts.
  */
 import { randomBytes } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Admission, rank, type FleetEvent } from "../src/admission.js";
 import { Engine } from "../src/engine.js";
 import { PostgresStore } from "../src/pgstate.js";
@@ -38,6 +38,18 @@ function fleetPolicy(): Policy {
   for (const team of TEAMS) {
     for (let j = 0; j < AGENTS_PER_TEAM; j++) policy.agents[`${team}-bot-${j}`] = { ...structuredClone(base), team };
   }
+  return policy;
+}
+
+/**
+ * The burst's policy: policy.yaml's caps, and a wait long enough for every call. The burst needs about
+ * 700 ms of database time per team, but passing a freed slot to another server takes a tick and a
+ * wake-up, which on a loaded machine adds up to more than policy.yaml's 2 s; these tests are about the
+ * caps and every call getting in, not about how long that takes. Giving up after the wait is tested below.
+ */
+function burstPolicy(): Policy {
+  const policy = fleetPolicy();
+  policy.fleet!.database.max_wait_ms = 30_000;
   return policy;
 }
 
@@ -117,7 +129,7 @@ describe.each(setups)("fleet admission: $name", (setup) => {
   beforeAll(async () => {
     stores = setup.make(`gdm_t_${randomBytes(5).toString("hex")}`);
     // One engine per server, all in front of the same database.
-    const engines = await Promise.all(stores.map(() => Engine.create({ policy: fleetPolicy(), dataDir: DATA_DIR, backend: db })));
+    const engines = await Promise.all(stores.map(() => Engine.create({ policy: burstPolicy(), dataDir: DATA_DIR, backend: db })));
     const policy = engines[0]!.policy;
     services = engines.map(
       (e, i) =>
@@ -132,6 +144,8 @@ describe.each(setups)("fleet admission: $name", (setup) => {
     );
     without = engines.map((e, i) => new Service(e, stores[i]!, { admission: false }));
     first = await burst(services, db);
+    // Each call's "finished" event is written after its answer, once its slot is freed: wait for all.
+    await vi.waitFor(() => expect(events.filter((e) => e.event === "finished").length).toBeGreaterThanOrEqual(callers.length), { timeout: 10_000, interval: 20 });
     report(`${setup.name}, admission`, first);
     usedAfterFirst = (await stores[0]!.usageToday(callers[0]!.subject, "query", new Date().toISOString().slice(0, 10))).calls;
   }, 60_000);
@@ -151,7 +165,13 @@ describe.each(setups)("fleet admission: $name", (setup) => {
 
   it(`with admission at most ${GLOBAL_CAP} queries run on the database at once`, () => {
     expect(first.peak).toBeLessThanOrEqual(GLOBAL_CAP);
-    expect(first.peak).toBeGreaterThanOrEqual(GLOBAL_CAP - 1); // and the slots are used
+  });
+
+  it("and the slots are used: admission hands out (nearly) all of them at once", () => {
+    // Counted from the slots admission held (its event log), not from the database: on a loaded
+    // machine a held slot can sit idle between servers' ticks, so the database peak may stay lower.
+    const admitted = events.filter((e) => e.event === "admitted" && e.run_id === "test");
+    expect(Math.max(...admitted.map((e) => e.in_flight!))).toBeGreaterThanOrEqual(GLOBAL_CAP - 1);
   });
 
   it(`no team has more than its cap (${JSON.stringify(TEAM_CAPS)}) running at once`, () => {
@@ -229,12 +249,83 @@ describe.each(storeKinds)("admission details (%s)", (kind) => {
     const svc = new Service(engine, store, { admission: adm, revealQueryId: true });
     const rs = await Promise.all([svc.query(ana(5), "SELECT 1 AS x"), svc.query(ana(6), "SELECT 1 AS x")]);
     expect(rs.map((r) => r.decision).sort()).toEqual(["allow", "busy"]);
-    for (const r of rs) {
-      expect(r.request_id).toMatch(/^Q-[0-9a-f]{12}$/);
-      const own = events.filter((e) => e.request_id === r.request_id).map((e) => e.event);
-      expect(own).toContain(r.decision === "allow" ? "finished" : "timed_out");
-    }
+    for (const r of rs) expect(r.request_id).toMatch(/^Q-[0-9a-f]{12}$/);
+    // "finished" is written once the slot is freed, in a tick after the answer (ADR 0014): wait for it.
+    await vi.waitFor(() => {
+      for (const r of rs) {
+        const own = events.filter((e) => e.request_id === r.request_id).map((e) => e.event);
+        expect(own).toContain(r.decision === "allow" ? "finished" : "timed_out");
+      }
+    }, { timeout: 5000, interval: 20 });
     await adm.close();
+  });
+
+  it("a waiter whose row expired while its server was stalled is registered again and still gets a slot", async () => {
+    // A server whose ticks stall for longer than the waiter lease (1 s): waiting for the SQLite lock blocks the
+    // whole process, and so can a slow machine. Meanwhile another server removes the waiter's row as expired.
+    const f = { ...policy().fleet!.database, max_wait_ms: 4000 };
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let stallUntil = 0;
+    const stalled = new Proxy(store, {
+      get: (t, k) => {
+        if (k === "write") {
+          return async (fn: Parameters<Store["write"]>[0]) => {
+            const w = stallUntil - Date.now();
+            if (w > 0) await sleep(w);
+            return t.write(fn);
+          };
+        }
+        const v = (t as any)[k];
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const a = new Admission(stalled, f, { serverId: "a", queryTimeoutMs: 1000 });
+    const b = new Admission(store, f, { serverId: "b", queryTimeoutMs: 1000 });
+    const ticket = (id: string) => ({ requestId: id, agent: "analytics-bot-0", team: "analytics", priority: "low" as const });
+    const holding = b.run(ticket("Q-hold"), () => sleep(1200));
+    await sleep(50);
+    const waiting = a.run(ticket("Q-wait"), async () => "ran");
+    await sleep(100); // its waiter row is in the shared state
+    stallUntil = Date.now() + 1400; // past the waiter lease, and past b freeing the slot
+    await holding;
+    expect(await waiting).toBe("ran");
+    await Promise.all([a.close(), b.close()]);
+  });
+
+  it("close() waits for every tick, also one chained while another ran: none touches the state after it", async () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    let closedAt = 0;
+    let lateWrites = 0;
+    let open = 0; // state transactions under way
+    const slow = new Proxy(store, {
+      get: (t, k) => {
+        if (k === "write") {
+          return async (fn: Parameters<Store["write"]>[0]) => {
+            if (closedAt) lateWrites++;
+            open++;
+            try {
+              await sleep(50);
+              return await t.write(fn);
+            } finally {
+              open--;
+            }
+          };
+        }
+        const v = (t as any)[k];
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const f = { ...policy().fleet!.database, max_concurrent_queries: 3, teams: { finance: { max_concurrent_queries: 3 }, analytics: { max_concurrent_queries: 3 }, support: { max_concurrent_queries: 3 } } };
+    const adm = new Admission(slow, f, { serverId: "c", queryTimeoutMs: 1000 });
+    const ticket = (id: string) => ({ requestId: id, agent: "analytics-bot-0", team: "analytics", priority: "low" as const });
+    // Three calls end one after another, so their releases queue ticks behind each other.
+    await Promise.all([1, 2, 3].map((i) => adm.run(ticket(`Q-close-${i}`), () => sleep(i * 20))));
+    await adm.close();
+    closedAt = Date.now();
+    expect(open).toBe(0);
+    await sleep(300);
+    expect(lateWrites).toBe(0);
+    expect((await store.write((tx) => tx.fleet.slots())).filter((x) => x.id.startsWith("Q-close-"))).toEqual([]);
   });
 
   it("the lease must outlive the query timeout", () => {
