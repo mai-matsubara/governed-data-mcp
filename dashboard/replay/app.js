@@ -605,17 +605,20 @@ function captions() {
   const same = entries.length === 2 && entries[0].clients === entries[1].clients;
   const setups = [...new Set(entries.map((e) => e.setup).filter(Boolean))];
   const measured = entries.length > 0 && entries.every((e) => e.measured);
-  let text = "Each dot is a simulated client, not an LLM agent. ";
+  let text = "";
   if (same) text += measured ? "Two separate runs, same setup and N" : "Both sides replay the same burst";
   text += setups.length ? `: ${setups.join("; ")}. ` : ". ";
   if (policies.length) text += `Clients: ${policies.join("; ")}. `;
   if (backends.length) text += `Database: ${backends.join("; ")}. `;
   const windows = [...new Set(entries.filter((e) => e.window).map((e) => windowText(e.window)))];
-  if (windows.length)
-    text += `Replay and tiles: calls first tried in the sample window (${windows.join("; ")}; run.json). `;
+  $("#lede").textContent =
+    "Each dot is a simulated client, not an LLM agent." +
+    (windows.length ? ` The replay shows the calls started in the ${windows.join("; ")}.` : "");
+  if (windows.length) text += "The tiles count only the replayed calls; the line at the top is the whole run (run.json). ";
   const preset = currentPreset();
   if (measured && preset?.note) text += preset.note;
   $("#caption").textContent = text;
+  $("#about").hidden = false;
   headline(entries);
   const badge = $("#badge");
   badge.hidden = !m.synthetic && !LIVE && !m.badge;
@@ -628,6 +631,9 @@ function captions() {
   const findings = m.findings ?? [];
   const pf = (m.preset_findings ?? []).filter((x) => x.preset === preset?.id);
   f.hidden = !findings.length && !pf.length;
+  $("#about-summary").textContent =
+    "How this was measured" +
+    (findings.length ? `, and the ${findings.length} benchmark target${findings.length > 1 ? "s" : ""} it missed` : "");
   f.innerHTML =
     (findings.length
       ? `<b>Not met in the benchmark</b> (${esc(m.findings_source ?? "results")}): ` +
@@ -644,21 +650,21 @@ function headline(entries) {
     h.hidden = true;
     return;
   }
-  const name = (e) => (e.condition === "A" ? "Without a limit" : `With fleet admission (${e.id})`);
+  const same = a.condition !== "A" && b.condition !== "A";
+  const name = (e) => (e.condition === "A" ? "Without a limit" : same ? e.id : "With fleet admission");
   const n = (x) => Number(x).toLocaleString("en-US");
   const one = (e) => {
     const m = e.metrics;
-    const busy = m.gave_up_busy ?? 0;
+    const failed = (m.errors ?? 0) + (m.gave_up_busy ?? 0);
     const cap = e.fleet?.max_concurrent_queries;
     return (
-      `${name(e)}: <b>${n(m.calls)} calls</b> (${n(Math.round(m.throughput_qps))}/s), ` +
-      `database exec p95 <b>${fmtS(m.exec_p95)}</b>, peak <b>${m.peak_global}</b> at once${cap ? ` (cap ${cap})` : ""}, ` +
-      `${m.errors ?? 0} timed out or failed${busy ? `, ${busy} gave up after busy retries` : ""}`
+      `${name(e)}: <b>${n(m.calls)} calls</b>, database p95 <b>${fmtS(m.exec_p95)}</b>, ` +
+      `peak <b>${m.peak_global}</b> at once${cap ? ` (cap ${cap})` : ""}${failed ? `, ${failed} failed` : ""}`
     );
   };
   const secs = [...new Set(entries.map((e) => e.client_policy?.duration_ms / 1000))].join(" / ");
   h.hidden = false;
-  h.innerHTML = `Whole ${secs} s runs, ${a.clients} clients each (run.json). ${one(a)}. ${one(b)}.`;
+  h.innerHTML = `<span>${a.clients} clients, ${secs} s.</span> <span>${one(a)}.</span> <span>${one(b)}.</span>`;
 }
 
 function render(force = false) {
