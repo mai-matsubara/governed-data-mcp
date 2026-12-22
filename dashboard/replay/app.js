@@ -117,7 +117,25 @@ async function loadBenchRun(entry) {
   return run;
 }
 
+/** A run on real servers, seen while it goes: the model is rebuilt from the lines received so far. */
+function liveBench(run) {
+  const finished = run.traces.map((ts) => new Set(ts.map((x) => x.k)));
+  return benchRun({
+    run: { t0: run.entry.t0 ?? 0, c: run.entry.condition, killedAt: null },
+    calls: run.calls,
+    traces: run.traces,
+    events: run.events,
+    fleet: run.entry.fleet,
+    open: { calls: [...run.openCalls.values()], db: run.starts.flatMap((ss, i) => ss.filter((x) => !finished[i].has(x.k))) },
+  });
+}
+
 function modelOf(run) {
+  if (run.traces) {
+    if (run.dirty || !run.model) run.model = liveBench(run);
+    run.dirty = false;
+    return run.model;
+  }
   if (run.bench) return run.model;
   if (run.dirty || !run.model) {
     run.model = buildRun({
@@ -258,6 +276,10 @@ function describeSide(side) {
       ? ` · ${e.client_policy.duration_ms / 1000} s`
       : "";
   const who = `${e.clients} clients · ${e.servers.length} servers${dur}`;
+  if (e.source === "bench-live" && !e.t0) {
+    side.sub.textContent = `${who} · ${e.condition === "A" ? "starting" : "runs next"}`;
+    return;
+  }
   side.sub.textContent = caps.enforced
     ? `${who} · cap ${caps.cap} (${teamCapText(caps.teamCaps)})`
     : `${who} · no cap enforced; dashed lines: proposed caps`;
@@ -542,6 +564,7 @@ function updateTiles(side, t) {
   T.failSub.textContent = parts.length ? parts.join(" · ") : "none so far";
   T.peak.innerHTML = `${s.peak} <small>${caps.cap !== null ? `/ cap ${caps.cap}` : ""}</small>`;
   if (caps.cap === null) T.peakSub.textContent = "no cap configured";
+  else if (!s.issued) T.peakSub.textContent = "not started";
   else if (s.overCap)
     T.peakSub.innerHTML = `<span class="bad">▲ ${(s.peak / caps.cap).toFixed(1)}× the ${caps.enforced ? "" : "proposed "}cap</span>`;
   else T.peakSub.innerHTML = `<span class="good">✓ never above the cap</span>`;
@@ -622,10 +645,10 @@ function captions() {
   headline(entries);
   const badge = $("#badge");
   badge.hidden = !m.synthetic && !LIVE && !m.badge;
-  badge.classList.toggle("measured", !m.synthetic && !LIVE);
+  badge.classList.toggle("measured", !m.synthetic);
   badge.textContent = m.synthetic
     ? LIVE ? "Live simulation, not measured" : "Synthetic fixture, not measured"
-    : LIVE ? "Live" : (m.badge ?? "Measured");
+    : (m.badge ?? (LIVE ? "Live" : "Measured"));
   badge.title = m.note ?? "";
   const f = $("#findings");
   const findings = m.findings ?? [];
@@ -642,10 +665,25 @@ function captions() {
     pf.map((x) => `<b>These runs:</b> ${esc(x.criterion)}: ${esc(x.measured)}, ${x.met ? "met" : "not met"}.`).join(" ");
 }
 
+function liveStatus({ phase, run, error }) {
+  const what = run === "A" ? "without a limit" : "with fleet admission";
+  if (phase === "failed") return `The run stopped: ${error}`;
+  if (phase === "starting") return `Starting three real servers, ${what}…`;
+  if (phase === "running")
+    return `Running now on three real servers, ${what}.${run === "A" ? "" : " Left: the run that just finished, on the same clock."}`;
+  if (phase === "finished") return `Finished ${what}.`;
+  return "Press Start burst: three real servers on this machine, first without a limit, then with one.";
+}
+
 /** The whole-run numbers of the two runs on screen, from their run.json (not the trimmed sample). */
 function headline(entries) {
   const h = $("#headline");
   const [a, b] = entries;
+  if (state.live?.source === "real" && state.live.phase !== "done") {
+    h.hidden = false;
+    h.textContent = liveStatus(state.live);
+    return;
+  }
   if (entries.length !== 2 || !a.metrics || !b.metrics || a.clients !== b.clients) {
     h.hidden = true;
     return;
@@ -683,6 +721,15 @@ function frame(now) {
   state.lastFrame = now;
   if (LIVE && state.following && state.live?.started_at) {
     state.t = Math.max(0, Date.now() - Date.parse(state.live.started_at));
+    if (state.live.phase === "done") {
+      // both runs are over: stop at the end, from here on the page is a replay of them
+      const end = Math.max(...Object.values(state.sides).map((s) => (s?.run ? modelOf(s.run).duration : 0)));
+      if (state.t >= end) {
+        state.t = end;
+        state.following = false;
+        layout();
+      }
+    }
     if (state.t > state.T * 0.92) layout();
   } else if (state.playing) {
     state.t = Math.min(state.T, state.t + dt * state.speed);
@@ -776,7 +823,10 @@ function startLive() {
     state.live = live;
     state.runs.clear();
     for (const entry of manifest.runs) {
-      state.runs.set(entry.id, { entry, events: [], clientMap: [], invalid: 0, model: null, dirty: true });
+      const run = { entry, events: [], clientMap: [], invalid: 0, model: null, dirty: true };
+      if (entry.source === "bench-live")
+        Object.assign(run, { bench: true, calls: [], openCalls: new Map(), traces: entry.servers.map(() => []), starts: entry.servers.map(() => []) });
+      state.runs.set(entry.id, run);
     }
     const [l, r] = manifest.default_pair ?? [];
     state.sides.left.run = state.runs.get(l) ?? null;
@@ -784,8 +834,20 @@ function startLive() {
     state.following = true;
     $("#golive").hidden = true;
     $("#burst").disabled = !live.can_burst;
+    $("#kill").hidden = live.source === "real"; // only the simulation and configured sources can kill a server
     $("#kill").disabled = !live.can_kill || !manifest.runs.length;
     $("#burst").title = live.can_burst ? "" : "No burst command is configured for this source";
+    layout();
+  });
+  es.addEventListener("live", (ev) => {
+    const { live, run } = JSON.parse(ev.data);
+    if (live.started_at !== state.live.started_at) state.following = true; // the next run starts the clock again
+    state.live = live;
+    if (run) {
+      Object.assign(state.runs.get(run.id).entry, run);
+      state.runs.get(run.id).dirty = true;
+    }
+    $("#burst").disabled = !live.can_burst;
     layout();
   });
   es.addEventListener("line", (ev) => {
@@ -794,6 +856,16 @@ function startLive() {
     if (!r) return;
     if (kind === "client") {
       r.clientMap.push(JSON.parse(line));
+    } else if (kind === "call") {
+      const c = JSON.parse(line); // without `e`: the call was just sent
+      if (c.e === undefined) r.openCalls.set(c.c, c);
+      else {
+        r.openCalls.delete(c.c);
+        r.calls.push(c);
+      }
+    } else if (/^(trace|start)-/.test(kind)) {
+      const [what, i] = kind.split("-");
+      (what === "trace" ? r.traces : r.starts)[i].push(JSON.parse(line));
     } else {
       const res = parseJsonl(line);
       r.events.push(...res.events);

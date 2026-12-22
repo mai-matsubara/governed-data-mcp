@@ -106,3 +106,23 @@ test("the real-backend sample: every call is paired by request_id, the window ma
     if (w && w.end_ms < run.duration) assert.ok(model.marks.some((m) => m.kind === "window_end"), `${name}: window end marked`);
   }
 });
+
+test("adapter: a run still going counts open database calls and keeps unanswered calls open", () => {
+  const t0 = 1_000_000;
+  const model = benchRun({
+    run: { t0, c: "A", killedAt: null },
+    calls: [{ c: 0, team: "finance", high: false, s: t0, e: t0 + 100, d: "allow", attempts: 1, busy: 0 }],
+    traces: [[{ s: t0 + 10, e: t0 + 90, team: "finance" }]],
+    open: {
+      calls: [{ c: 0, team: "finance", high: false, s: t0 + 100 }, { c: 1, team: "finance", high: true, s: t0 + 50 }, { c: 2, team: "support", high: false, s: t0 + 60 }],
+      db: [{ s: t0 + 70, team: "finance" }],
+    },
+  });
+  assert.equal(valueAt(model.db, 80), 2);
+  assert.equal(valueAt(model.db, 5000), 1); // still running
+  const at = (c) => clientState(model.clients.get(c), 200);
+  assert.deepEqual(["c000", "c001", "c002"].map(at), ["waiting", "running", "waiting"]);
+  const s = summarize(model, 200);
+  assert.deepEqual([s.issued, s.ok, s.failed], [4, 1, 0]);
+  assert.equal(model.attemptStats.exec.length, 1);
+});

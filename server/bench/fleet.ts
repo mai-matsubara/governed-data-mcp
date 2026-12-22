@@ -3,7 +3,7 @@
  * MCP (HTTP, bearer tokens) to three `gdm serve-http` processes that share Postgres state.
  *
  *   npx tsx bench/fleet.ts [--conditions A,B,C] [--clients 1,10,50,100] [--runs 5] [--duration 8000]
- *                          [--delay 200] [--kill] [--sample DIR] [--out FILE] [--aging MS]
+ *                          [--delay 200] [--kill] [--sample DIR] [--out FILE] [--aging MS] [--live]
  *
  * Conditions: A no fleet section (as before ADR 0014); B global and team caps; C caps and priorities.
  * Clients: 40 % finance (finance-reporting), 30 % analytics (analytics-agent), 30 % support, of which
@@ -13,6 +13,9 @@
  * Every database call is timed by the server process itself (GDM_BENCH_TRACE), independently of the
  * admission code; peaks and cap violations are counted from those timings. Queue waits come from the
  * admission event log (JSONL v1).
+ *
+ * --live prints one JSON line per phase of a run on stdout and writes calls as they start and end
+ * (calls-live.jsonl), for the dashboard (`dashboard/live/server.mjs --source real`).
  *
  * The bench signs its own access tokens with a key made for the run (as the local authorization
  * server would); subjects are synthetic. Needs `npm run build` and `gdm pg-state-setup`.
@@ -100,8 +103,17 @@ interface Srv {
   exited: Promise<void>;
 }
 
+/** Server processes still running, stopped when the bench itself is told to stop. */
+const running = new Set<ChildProcess>();
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    for (const p of running) p.kill("SIGTERM");
+    process.exit(130);
+  });
+}
+
 /** Three servers; all trust the token issuer that server 0 runs, whose signing key is in `dir`/keys. */
-async function startServers(dir: string, runId: string, schema: string, delay: number): Promise<{ servers: Srv[]; authUrl: string }> {
+async function startServers(dir: string, runId: string, schema: string, delay: number, live = false): Promise<{ servers: Srv[]; authUrl: string }> {
   const ports = await Promise.all([...Array(SERVERS * 2)].map(freePort));
   const authUrl = `http://localhost:${ports[0]}`;
   const out: Srv[] = [];
@@ -121,9 +133,12 @@ async function startServers(dir: string, runId: string, schema: string, delay: n
       GDM_RUN_ID: runId,
       GDM_FLEET_EVENTS: join(dir, `events-s${i}.jsonl`),
       GDM_BENCH_TRACE: join(dir, `trace-s${i}.jsonl`),
+      ...(live ? { GDM_BENCH_STARTS: join(dir, `starts-s${i}.jsonl`) } : {}),
       ...(delay ? { GDM_BENCH_DELAY_MS: String(delay) } : {}),
     };
     const proc = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", CLI, "serve-http"], { env, stdio: ["ignore", "ignore", "pipe"] });
+    running.add(proc);
+    proc.on("exit", () => running.delete(proc));
     let err = "";
     const ready = new Promise<void>((resolve, reject) => {
       proc.stderr!.on("data", (d: Buffer) => {
@@ -170,7 +185,11 @@ interface CallRec {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function runOnce(opts: { c: Condition; n: number; duration: number; delay: number; kill?: boolean; keep?: string; aging?: number }) {
+async function runOnce(opts: { c: Condition; n: number; duration: number; delay: number; kill?: boolean; keep?: string; aging?: number; live?: boolean }) {
+  const say = (phase: string, more: object = {}) => {
+    if (opts.live) process.stdout.write(`${JSON.stringify({ phase, c: opts.c, n: opts.n, duration: opts.duration, ...more })}\n`);
+  };
+  say("starting");
   const runId = `bench-${opts.c}-n${opts.n}-${randomBytes(3).toString("hex")}`;
   const dir = mkdtempSync(join(tmpdir(), "gdm-bench-"));
   mkdirSync(join(dir, "keys"));
@@ -178,7 +197,7 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
   writeFileSync(join(dir, "policy.yaml"), policyFor(opts.c, opts.aging));
   const key = await loadOrCreateKey(join(dir, "keys"));
   const schema = `gdm_bench_${randomBytes(4).toString("hex")}`;
-  const { servers, authUrl: issuer } = await startServers(dir, runId, schema, opts.delay);
+  const { servers, authUrl: issuer } = await startServers(dir, runId, schema, opts.delay, opts.live);
   const authUrl = new URL(issuer);
   const kinds = kindsFor(opts.n);
 
@@ -213,7 +232,11 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
   }
 
   const recs: CallRec[] = [];
+  const note = (rec: object) => {
+    if (opts.live) appendFileSync(join(dir, "calls-live.jsonl"), `${JSON.stringify(rec)}\n`);
+  };
   const t0 = Date.now();
+  say("started", { dir, run_id: runId, t0, caps: CAPS, servers: servers.map((s) => `s${s.i}`) });
   const deadline = t0 + opts.duration;
   let killedAt: number | null = null;
   const dead = new Set<number>();
@@ -233,6 +256,7 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
         let attempts = 0;
         let busy = 0;
         const ids: string[] = [];
+        note({ c: cl.i, team: cl.k.team, high: cl.k.high, s });
         try {
           for (;;) {
             attempts++;
@@ -251,7 +275,9 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
           reason = "CLIENT_ERROR";
         }
         // request_id: the last attempt's (the one `d` is from); request_ids: every attempt, busy ones included.
-        recs.push({ c: cl.i, kind: cl.k.kind, team: cl.k.team, high: cl.k.high, s, e: Date.now(), d, reason, attempts, busy, request_id: ids.at(-1) ?? null, request_ids: ids });
+        const rec: CallRec = { c: cl.i, kind: cl.k.kind, team: cl.k.team, high: cl.k.high, s, e: Date.now(), d, reason, attempts, busy, request_id: ids.at(-1) ?? null, request_ids: ids };
+        recs.push(rec);
+        note(rec);
       }
     }),
   );
@@ -262,6 +288,7 @@ async function runOnce(opts: { c: Condition; n: number; duration: number; delay:
   const traces = readJsonl<{ s: number; e: number; team: string | null }>(dir, "trace-");
   const events = readJsonl<FleetEvent>(dir, "events-");
   const m = metrics(opts, recs, traces, events, t0, deadline, killedAt);
+  say("finished", { metrics: m });
   if (opts.keep) {
     const to = join(opts.keep, `${opts.c}-n${opts.n}${opts.kill ? "-kill" : ""}${opts.delay ? "" : "-real"}`);
     mkdirSync(to, { recursive: true });
@@ -380,6 +407,7 @@ async function main() {
   const duration = Number(arg("duration", "8000"));
   const delay = Number(arg("delay", "200"));
   const kill = process.argv.includes("--kill");
+  const live = process.argv.includes("--live");
   const keep = process.argv.includes("--sample") ? arg("sample", "") : undefined;
   // Exploratory only (not part of the acceptance runs): another aging threshold for condition B/C.
   const aging = process.argv.includes("--aging") ? Number(arg("aging", "")) : undefined;
@@ -389,7 +417,7 @@ async function main() {
   for (let r = 0; r < runs; r++) {
     for (const n of ns) {
       for (const c of conditions) {
-        const m = await runOnce({ c, n, duration, delay, kill, keep: r === 0 ? keep : undefined, aging });
+        const m = await runOnce({ c, n, duration, delay, kill, keep: r === 0 ? keep : undefined, aging, live });
         appendFileSync(outFile, JSON.stringify({ rep: r, ...(aging !== undefined ? { aging_ms: aging } : {}), ...m }) + "\n");
         process.stderr.write(`${c} n=${n} rep=${r}: ok ${(Number(m.success_rate) * 100).toFixed(1)}% ${Number(m.throughput_qps).toFixed(1)} q/s peak ${m.peak_global} viol ${m.cap_violations} qw95 ${m.queue_wait_p95} exec95 ${m.exec_p95}\n`);
       }

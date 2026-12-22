@@ -62,6 +62,21 @@ URL parameters: `manifest`, `left`, `right`, `t` (seconds), `speed`, `play=1`, `
 `preset=real-n100|delay-n50` picks the preset. For example `replay/?left=B-n100&right=B-n100-kill&t=7`
 shows a server killed while holding slots.
 
+**With real servers**: the button runs the benchmark on this machine, first without a limit and then with
+fleet admission, about 30 seconds in all. The dots follow the calls as they happen; during the second run
+the first one is replayed beside it on the same clock. The two do not run at the same time because they
+would compete for the same CPU. One run each, so the numbers vary from run to run.
+A recording of one such run (41 s, not sped up) is at the top of the [main README](../README.md).
+
+```bash
+cd server && npm ci && npm run build && cd ..          # once, as is `uv run gdm-generate`
+node --disable-warning=ExperimentalWarning server/dist/src/cli.js pg-state-setup   # once; shared Postgres state
+node dashboard/live/server.mjs --source real           # --duration 8000
+```
+
+While a call has no answer yet, the page knows its team but not which client's query is on the database, so
+which dot of a team is blue can be off until the answer arrives; the counts are exact.
+
 To tail real servers' files instead of the simulator:
 
 ```bash

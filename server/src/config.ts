@@ -77,6 +77,8 @@ export async function openRuntime(): Promise<Runtime> {
  *   GDM_BENCH_DELAY_MS  adds a fixed wait before every database call (the real backend still runs);
  *   GDM_BENCH_TRACE     appends the start and end of every database call to a JSONL file, to count
  *                       how many ran at once independently of the admission events.
+ *   GDM_BENCH_STARTS    with GDM_BENCH_TRACE: also appends a line when a database call starts, so a live
+ *                       view can show the calls still running. Lines pair up by `k`.
  * Either one also adds the call's `request_id` to query results and trace lines, so a client's
  * calls can be matched to their database calls and admission events.
  */
@@ -91,14 +93,18 @@ function benchWrapper(policy: Policy): ((r: Runner, p: Principal) => Runner) | u
     }; query results carry their request_id. Not for normal use.\n`,
   );
   const sink = traceFile ? openTrace(traceFile) : undefined;
+  const starts = traceFile && process.env.GDM_BENCH_STARTS ? openTrace(process.env.GDM_BENCH_STARTS) : undefined;
+  let calls = 0;
   const timed = async <T>(p: Principal, fn: () => Promise<T>): Promise<T> => {
     const s = Date.now();
+    const team = p.agent !== undefined ? (policy.agents[p.agent]?.team ?? null) : null;
+    const k = starts ? calls++ : undefined; // left out of the JSON when undefined
+    starts?.(`${JSON.stringify({ k, s, team })}\n`);
     try {
       if (delay) await new Promise((r) => setTimeout(r, delay));
       return await fn();
     } finally {
-      const team = p.agent !== undefined ? (policy.agents[p.agent]?.team ?? null) : null;
-      sink?.(`${JSON.stringify({ s, e: Date.now(), team, request_id: currentQuery.getStore()?.id ?? null })}\n`);
+      sink?.(`${JSON.stringify({ k, s, e: Date.now(), team, request_id: currentQuery.getStore()?.id ?? null })}\n`);
     }
   };
   return (r, p) => ({
