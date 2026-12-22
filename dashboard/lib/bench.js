@@ -26,8 +26,10 @@ import { buildRun, percentile, peakUntil } from "./model.js";
  * @param {object[][]} input.traces one array per server, parsed trace-s*.jsonl
  * @param {object[]} [input.events] v1 events from every server (none for condition A)
  * @param {object|null} [input.fleet] the run's caps as a fleet config (null when admission was off)
+ * @param {{calls: object[], db: object[]}} [input.open] a run still going: the clients' calls without an
+ *   answer yet ({c, team, high, s}) and the database calls not finished yet ({s, team})
  */
-export function benchRun({ run, calls, traces, events = [], fleet = null }) {
+export function benchRun({ run, calls, traces, events = [], fleet = null, open = { calls: [], db: [] } }) {
   const t0 = run.t0;
   const rel = (ms) => ms - t0;
   const marks = [];
@@ -65,9 +67,11 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
     .flat()
     .map((x) => ({ s: rel(x.s), e: rel(x.e), team: x.team ?? "(none)", request_id: x.request_id ?? null }))
     .filter((x) => x.e >= 0);
-  const db = steps(all);
+  const openDb = open.db.map((x) => ({ s: rel(x.s), e: null, team: x.team ?? "(none)" }));
+  const seen = [...all, ...openDb];
+  const db = steps(seen);
   const teamSeries = {};
-  for (const team of new Set(all.map((x) => x.team))) teamSeries[team] = steps(all.filter((x) => x.team === team));
+  for (const team of new Set(seen.map((x) => x.team))) teamSeries[team] = steps(seen.filter((x) => x.team === team));
 
   // Intervals to pair with calls: the admitted, finished calls of the events (B, C), else the traces (A).
   const intervals = ev
@@ -76,7 +80,9 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
         .map((r) => ({ s: r.tStart, e: r.tEnd, team: r.team ?? "(none)" }))
     : all.map((x) => ({ ...x }));
   const prioritised = run.c === "C";
-  const ordered = calls.map((c) => ({ ...c, s: rel(c.s), e: rel(c.e) })).sort((a, b) => a.e - b.e);
+  const ordered = [...calls, ...open.calls.map((c) => ({ ...c, e: Infinity, d: null, attempts: 1, busy: 0 }))]
+    .map((c) => ({ ...c, s: rel(c.s), e: rel(c.e) }))
+    .sort((a, b) => a.e - b.e);
   const callIndex = new Map();
   const requests = new Map();
   let matched = 0;
@@ -110,6 +116,13 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
     intervals.filter((iv) => !iv.request_id || !exact.size),
   );
   for (const [c, iv] of exact) pairs.set(c, iv);
+  // Still running: which call a database call belongs to is known only with the answer, so give each to
+  // the longest-waiting open call of its team. Counts per team are exact; which dot is blue may be off.
+  const waiting = ordered.filter((c) => c.d === null).sort((a, b) => a.s - b.s);
+  for (const iv of openDb.sort((a, b) => a.s - b.s)) {
+    const i = waiting.findIndex((c) => c.team === iv.team && c.s <= iv.s + 5);
+    if (i >= 0) pairs.set(waiting.splice(i, 1)[0], iv);
+  }
   for (const c of ordered) {
     const ok = c.d === "allow";
     const iv = pairs.get(c) ?? null;
@@ -133,11 +146,11 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
       tQueued: null,
       tAdmitted: null,
       tStart: iv ? iv.s : null,
-      tEnd: c.e,
-      outcome: ok ? "ok" : /busy/i.test(c.d) ? "busy" : "error",
+      tEnd: c.d === null ? null : c.e,
+      outcome: c.d === null ? null : ok ? "ok" : /busy/i.test(c.d) ? "busy" : "error",
       reason: c.d,
       queueWait: null,
-      exec: iv ? iv.e - iv.s : null,
+      exec: iv && iv.e !== null ? iv.e - iv.s : null,
       aged: false,
     });
   }
@@ -157,7 +170,8 @@ export function benchRun({ run, calls, traces, events = [], fleet = null }) {
 
   const duration = Math.max(
     0,
-    ...ordered.map((c) => c.e),
+    ...ordered.map((c) => (c.d === null ? c.s : c.e)),
+    ...openDb.map((x) => x.s),
     ...all.map((x) => x.e),
     ev ? ev.duration : 0,
   );
@@ -235,7 +249,10 @@ function pairCalls(calls, intervals) {
 
 function steps(intervals) {
   const d = [];
-  for (const x of intervals) d.push({ t: x.s, d: 1 }, { t: x.e, d: -1 });
+  for (const x of intervals) {
+    d.push({ t: x.s, d: 1 });
+    if (x.e !== null) d.push({ t: x.e, d: -1 }); // null: still running
+  }
   d.sort((a, b) => a.t - b.t || a.d - b.d);
   const out = [{ t: 0, n: 0 }];
   let n = 0;

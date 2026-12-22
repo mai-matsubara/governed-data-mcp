@@ -4,6 +4,10 @@
 //
 //   node dashboard/live/server.mjs                       simulated burst (default): files are
 //                                                        written in real time by the simulator
+//   node dashboard/live/server.mjs --source real         Start burst runs the benchmark on this machine:
+//                                                        three real servers without a limit, then with
+//                                                        one (needs `npm run build`, the generated data
+//                                                        and `gdm pg-state-setup`)
 //   node dashboard/live/server.mjs --source files --manifest path/to/manifest.json
 //                                                        tail the files real servers write
 // Options: --port 8765  --host 127.0.0.1  --out <dir for simulated files, default var/dashboard-live>
@@ -45,7 +49,7 @@ function emptySession() {
       default_pair: [],
       runs: [],
     },
-    live: { source: SOURCE, started_at: null, can_burst: SOURCE === "sim", can_kill: false },
+    live: { source: SOURCE, started_at: null, can_burst: SOURCE !== "files", can_kill: false },
     tails: [],
   };
 }
@@ -219,6 +223,86 @@ if (SOURCE === "files") {
   setInterval(loadFilesManifest, 500);
 }
 
+// ---------- source: the benchmark, run for real on this machine ----------
+const REAL_FLEET = { max_concurrent_queries: 10, teams: { finance: { max_concurrent_queries: 4 }, analytics: { max_concurrent_queries: 3 }, support: { max_concurrent_queries: 3 } } };
+const REAL_MS = Number(args.duration ?? 8000);
+let bench = null; // the running benchmark process
+
+function realEntry(id, label, n, fleet) {
+  return {
+    id, label, condition: id, source: "bench-live", measured: true, clients: n, servers: ["s0", "s1", "s2"],
+    run_id: null, started_at: null, t0: null, fleet, events: [], marks: [], metrics: null,
+    client_policy: { kind: "simulated", description: "simulated clients (no model) in a closed loop, retrying busy up to 3 times", duration_ms: REAL_MS },
+    backend: { kind: "real", description: "DuckDB in each server process, no added delay" },
+    setup: "three gdm serve-http processes sharing Postgres state",
+  };
+}
+
+function update(live, run) {
+  current.live = { ...current.live, ...live };
+  if (run) Object.assign(current.manifest.runs.find((r) => r.id === run.id), run);
+  broadcast("live", { live: current.live, run: run ?? null });
+}
+
+function startReal(n) {
+  if (bench) return false;
+  current = {
+    manifest: {
+      ...emptySession().manifest,
+      badge: "Live: real servers on this machine",
+      note: "Started from this page: server/bench/fleet.ts, conditions A and C, one run each.",
+      reference_fleet: REAL_FLEET,
+      default_pair: ["A", "C"],
+      runs: [realEntry("A", "No fleet limit", n, null), realEntry("C", "Fleet admission: caps and two priorities", n, REAL_FLEET)],
+    },
+    live: { source: "real", started_at: null, can_burst: false, can_kill: false, phase: "starting", run: "A" },
+    tails: [],
+  };
+  announce();
+  mkdirSync(OUT, { recursive: true });
+  const cmd = ["bench/fleet.ts", "--conditions", "A,C", "--clients", String(n), "--runs", "1", "--duration", String(REAL_MS), "--delay", "0", "--live", "--out", join(OUT, "real-runs.jsonl")];
+  bench = spawn(join(repo, "server", "node_modules", ".bin", "tsx"), cmd, { cwd: join(repo, "server"), stdio: ["ignore", "pipe", "pipe"] });
+  let rest = "";
+  let err = "";
+  bench.stdout.on("data", (d) => {
+    const parts = (rest + d).split("\n");
+    rest = parts.pop();
+    for (const l of parts) if (l.startsWith("{")) onPhase(JSON.parse(l));
+  });
+  bench.stderr.on("data", (d) => {
+    err = (err + d).slice(-2000);
+    process.stderr.write(d);
+  });
+  const ended = (why) => {
+    if (!bench) return;
+    bench = null;
+    update(why ? { phase: "failed", error: why, started_at: null, can_burst: true } : { phase: "done", can_burst: true });
+  };
+  bench.on("error", (e) => ended(e.message));
+  bench.on("close", (code) => ended(code === 0 ? null : (err.split("\n").find((l) => /Error/.test(l)) ?? `the benchmark exited with ${code}`)));
+  return true;
+}
+
+function onPhase(p) {
+  if (p.phase === "started") {
+    const file = (f, kind) => new Tail(p.c, kind, join(p.dir, f));
+    current.tails.push(
+      file("calls-live.jsonl", "call"),
+      ...p.servers.flatMap((s, i) => [file(`starts-${s}.jsonl`, `start-${i}`), file(`trace-${s}.jsonl`, `trace-${i}`), file(`events-${s}.jsonl`, "event")]),
+    );
+    const started_at = new Date(p.t0).toISOString();
+    update({ phase: "running", run: p.c, started_at }, { id: p.c, run_id: p.run_id, t0: p.t0, started_at });
+  } else if (p.phase === "finished") {
+    for (const t of current.tails) t.poll(); // the last lines before the totals
+    update({ phase: "finished", run: p.c }, { id: p.c, metrics: p.metrics });
+  } else update({ phase: p.phase, run: p.c });
+}
+for (const sig of ["SIGINT", "SIGTERM"])
+  process.on(sig, () => {
+    bench?.kill("SIGTERM"); // it stops its own servers
+    process.exit(0);
+  });
+
 function runCommand(cmd, env) {
   // Commands come from the operator's own manifest on this machine, not from the browser.
   const child = spawn(cmd, { shell: true, stdio: "inherit", env: { ...process.env, ...env } });
@@ -264,6 +348,9 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/burst" && req.method === "POST") {
       const n = Math.max(1, Math.min(100, Math.round(Number((await body(req)).clients) || 100)));
       if (SOURCE === "sim") startBurst(n);
+      else if (SOURCE === "real") {
+        if (!startReal(n)) return reply(res, 409, "a run is already going");
+      }
       else if (current.commands?.burst_command) runCommand(current.commands.burst_command, { GDM_DASH_CLIENTS: String(n) });
       else return reply(res, 409, "no burst command configured");
       return reply(res, 202, "ok");
